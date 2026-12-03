@@ -1,5 +1,5 @@
 {
-  // `hop=` specifies server UDP port-hopping range/list; `hop_int=` sets randomized hop interval in seconds!
-  "uri": "qveil://REPLACE_WITH_PUBLIC_KEY@YOUR_SERVER_IP:38492?fec=auto&hop=32000-36000&hop_int=15-40&sid=0123456789abcdef&sni=www.cloudflare.com#QVeil-Go-Node",
+  // `mode=auto` prefers UDP HTTP/3 + Port/DCID Hopping and seamlessly falls back to outer TCP TLS 1.3 if UDP is blocked!
+  "uri": "qveil://REPLACE_WITH_PUBLIC_KEY@YOUR_SERVER_IP:38492?fec=auto&hop=32000-36000&hop_int=15-40&mode=auto&sid=0123456789abcdef&sni=www.cloudflare.com#QVeil-Go-Node",
   "socks_listen": "127.0.0.1:1080"
 }

@@ -10,6 +10,8 @@ const (
 	FTPadding       byte = 0x00
 	FTPing          byte = 0x01
 	FTPong          byte = 0x02
+	FTNewConnID     byte = 0x04
+	FTRetireConnID  byte = 0x05
 	FTConnectTCP    byte = 0x10
 	FTStreamData    byte = 0x11
 	FTStreamAck     byte = 0x12
@@ -111,6 +113,19 @@ func AppendPing(dst []byte, tsMicros uint64, isPong bool) []byte {
 	return binary.BigEndian.AppendUint64(dst, tsMicros)
 }
 
+// AppendNewConnID appends an RFC 9000 §9.5 unlinkable spare Connection ID token frame.
+func AppendNewConnID(dst []byte, seq uint64, cid [CIDLen]byte) []byte {
+	dst = append(dst, FTNewConnID)
+	dst = AppendVarint(dst, seq)
+	return append(dst, cid[:]...)
+}
+
+// AppendRetireConnID notifies the server that an old Connection ID can be retired after path migration.
+func AppendRetireConnID(dst []byte, cid [CIDLen]byte) []byte {
+	dst = append(dst, FTRetireConnID)
+	return append(dst, cid[:]...)
+}
+
 // AppendConnectTCP appends a `CONNECT_TCP` frame with optional coalesced initial payload.
 func AppendConnectTCP(dst []byte, streamID uint64, host string, port uint16, initData []byte) []byte {
 	dst = append(dst, FTConnectTCP)
@@ -189,6 +204,7 @@ type DecodedFrame struct {
 	Flags      byte
 	ErrCode    uint64
 	Timestamp  uint64
+	ConnID     [CIDLen]byte
 	FlowID     uint64
 	FragID     uint16
 	FragIdx    uint8
@@ -217,6 +233,25 @@ func DecodeFrames(buf []byte, dst []DecodedFrame) ([]DecodedFrame, error) {
 			ts := binary.BigEndian.Uint64(buf[pos : pos+8])
 			pos += 8
 			dst = append(dst, DecodedFrame{Type: ft, Timestamp: ts})
+
+		case FTNewConnID:
+			seq, np, err := DecodeVarint(buf, pos)
+			if err != nil || np+CIDLen > len(buf) {
+				return dst, ErrMalformedFrame
+			}
+			var cid [CIDLen]byte
+			copy(cid[:], buf[np:np+CIDLen])
+			pos = np + CIDLen
+			dst = append(dst, DecodedFrame{Type: FTNewConnID, Seq: seq, ConnID: cid})
+
+		case FTRetireConnID:
+			if pos+CIDLen > len(buf) {
+				return dst, ErrMalformedFrame
+			}
+			var cid [CIDLen]byte
+			copy(cid[:], buf[pos:pos+CIDLen])
+			pos += CIDLen
+			dst = append(dst, DecodedFrame{Type: FTRetireConnID, ConnID: cid})
 
 		case FTConnectTCP:
 			sid, np, err := DecodeVarint(buf, pos)

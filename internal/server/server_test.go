@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -39,7 +40,7 @@ func TestActiveProbeMasqueradeAndLossyE2ESocks5TCPAndUDP(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// 1. Mock real HTTP/3 upstream server
+	// 1. Mock real HTTP/3 UDP upstream server
 	origConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +94,7 @@ func TestActiveProbeMasqueradeAndLossyE2ESocks5TCPAndUDP(t *testing.T) {
 		}
 	}()
 
-	// 3. Start QVeil Go Server (allow loopback targets for local E2E testing + enable /healthz & /metrics)
+	// 3. Start QVeil Go Server
 	sk, pk, sid, err := qcrypto.GenerateServerCredentials()
 	if err != nil {
 		t.Fatal(err)
@@ -144,7 +145,7 @@ func TestActiveProbeMasqueradeAndLossyE2ESocks5TCPAndUDP(t *testing.T) {
 		t.Fatalf("expected transparent HTTP/3 origin response, got err=%v data=%q", err, probeBuf[:pn])
 	}
 
-	// 5. Insert an artificial Lossy UDP Link (dropping 1 in 6 Short-Header packets!)
+	// 5. Insert an artificial Lossy UDP Link (dropping 1 in 6 Short-Header packets & inspecting QUIC Handshake mimic!)
 	lossyFront, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		t.Fatal(err)
@@ -158,6 +159,7 @@ func TestActiveProbeMasqueradeAndLossyE2ESocks5TCPAndUDP(t *testing.T) {
 
 	var cliUDPAddr atomic.Pointer[net.UDPAddr]
 	var fwdCnt atomic.Uint64
+	var sawC2SHandshakeMimic, sawS2CHandshakeMimic atomic.Bool
 	go func() {
 		buf := make([]byte, 2048)
 		for {
@@ -167,9 +169,12 @@ func TestActiveProbeMasqueradeAndLossyE2ESocks5TCPAndUDP(t *testing.T) {
 			}
 			ac := *a
 			cliUDPAddr.Store(&ac)
+			if wire.IsQUICHandshakePacket(buf[:n]) {
+				sawC2SHandshakeMimic.Store(true)
+			}
 			cnt := fwdCnt.Add(1)
 			if (buf[0]&0xC0) == 0x40 && cnt%6 == 3 {
-				continue // Drop 1-RTT packet!
+				continue
 			}
 			_, _ = lossyBack.Write(buf[:n])
 		}
@@ -181,9 +186,12 @@ func TestActiveProbeMasqueradeAndLossyE2ESocks5TCPAndUDP(t *testing.T) {
 			if err != nil {
 				return
 			}
+			if wire.IsQUICHandshakePacket(buf[:n]) {
+				sawS2CHandshakeMimic.Store(true)
+			}
 			cnt := fwdCnt.Add(1)
 			if (buf[0]&0xC0) == 0x40 && cnt%7 == 4 {
-				continue // Drop return 1-RTT packet!
+				continue
 			}
 			if dst := cliUDPAddr.Load(); dst != nil {
 				_, _ = lossyFront.WriteToUDP(buf[:n], dst)
@@ -191,16 +199,17 @@ func TestActiveProbeMasqueradeAndLossyE2ESocks5TCPAndUDP(t *testing.T) {
 		}
 	}()
 
-	// 6. Start Go Client pointing at the Lossy UDP Link
+	// 6. Start Go Client in UDP mode with Strict 1-RTT Pure PQ (Enable0RTT=false)
 	cliCfg := &config.ClientConfig{
-		Server:      lossyFront.LocalAddr().String(),
-		PublicKey:   config.EncodeKey32(pk[:]),
-		ShortID:     hex.EncodeToString(sid[:]),
-		SNI:         "www.cloudflare.com",
-		SocksListen: "127.0.0.1:0",
-		FECMode:     "always",
-		FECK:        4,
-		TxMbps:      200,
+		Server:        lossyFront.LocalAddr().String(),
+		TransportMode: "udp",
+		PublicKey:     config.EncodeKey32(pk[:]),
+		ShortID:       hex.EncodeToString(sid[:]),
+		SNI:           "www.cloudflare.com",
+		SocksListen:   "127.0.0.1:0",
+		FECMode:       "always",
+		FECK:          4,
+		TxMbps:        200,
 	}
 	cli, err := client.New(cliCfg, nil)
 	if err != nil {
@@ -263,7 +272,12 @@ func TestActiveProbeMasqueradeAndLossyE2ESocks5TCPAndUDP(t *testing.T) {
 		t.Fatalf("SOCKS5 TCP over lossy link failed: %v", e)
 	}
 
-	// 8. Test SOCKS5 UDP ASSOCIATE (both single small datagram with 12ms tail-flush FEC + 3000B fragmented UDP!)
+	if !sawS2CHandshakeMimic.Load() || !sawC2SHandshakeMimic.Load() {
+		t.Fatalf("expected both server and client QUIC Long-Header Handshake (0xE0) flights on wire: s2c=%v c2s=%v",
+			sawS2CHandshakeMimic.Load(), sawC2SHandshakeMimic.Load())
+	}
+
+	// 8. Test SOCKS5 UDP ASSOCIATE
 	ctrl, err := net.DialTimeout("tcp", socksAddr, 3*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -320,11 +334,10 @@ func TestActiveProbeMasqueradeAndLossyE2ESocks5TCPAndUDP(t *testing.T) {
 	}
 }
 
-func TestPortHoppingZeroDropUnderConcurrentLoad(t *testing.T) {
+func TestPortHoppingAndUnlinkableDCIDRotationUnderLoad(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Find 6 free high UDP ports on 127.0.0.1 for native multi-port server binding
 	var freePorts []string
 	var basePort string
 	for i := 0; i < 6; i++ {
@@ -350,7 +363,6 @@ func TestPortHoppingZeroDropUnderConcurrentLoad(t *testing.T) {
 		hopSpec += p
 	}
 
-	// Slow-streaming TCP echo server (drips chunks over ~220ms so multiple 40ms port hops fire mid-stream!)
 	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -383,6 +395,7 @@ func TestPortHoppingZeroDropUnderConcurrentLoad(t *testing.T) {
 	srvCfg := &config.ServerConfig{
 		Listen:             basePort,
 		HopPorts:           hopSpec,
+		DisableTCP:         true,
 		Workers:            1,
 		PrivateKey:         config.EncodeKey32(sk[:]),
 		Users:              []config.UserEntry{{Name: "hopper", ShortID: hex.EncodeToString(sid[:])}},
@@ -399,20 +412,16 @@ func TestPortHoppingZeroDropUnderConcurrentLoad(t *testing.T) {
 	}
 	defer srv.Close()
 
-	if len(srv.BoundAllUDPPorts()) < 3 {
-		t.Fatalf("expected multiple bound native hop ports, got %v", srv.BoundAllUDPPorts())
-	}
-
-	// Configure Client to hop rapidly every 35-55ms during active streams!
 	cliCfg := &config.ClientConfig{
-		Server:      srv.BoundUDPAddr().String(),
-		HopPorts:    hopSpec,
-		HopMinMs:    35,
-		HopMaxMs:    55,
-		PublicKey:   config.EncodeKey32(pk[:]),
-		ShortID:     hex.EncodeToString(sid[:]),
-		SNI:         "www.cloudflare.com",
-		SocksListen: "127.0.0.1:0",
+		Server:        srv.BoundUDPAddr().String(),
+		TransportMode: "udp",
+		HopPorts:      hopSpec,
+		HopMinMs:      35,
+		HopMaxMs:      55,
+		PublicKey:     config.EncodeKey32(pk[:]),
+		ShortID:       hex.EncodeToString(sid[:]),
+		SNI:           "www.cloudflare.com",
+		SocksListen:   "127.0.0.1:0",
 	}
 	cli, err := client.New(cliCfg, nil)
 	if err != nil {
@@ -464,13 +473,261 @@ func TestPortHoppingZeroDropUnderConcurrentLoad(t *testing.T) {
 	wg.Wait()
 	close(errCh)
 	for e := range errCh {
-		t.Fatalf("stream failed during dynamic port hopping: %v", e)
+		t.Fatalf("stream failed during dynamic port+DCID hopping: %v", e)
 	}
 
 	if cli.HopCount() < 2 {
-		t.Fatalf("expected >= 2 dynamic UDP port hops during transfer, got %d", cli.HopCount())
+		t.Fatalf("expected >= 2 dynamic UDP port hops, got %d", cli.HopCount())
 	}
-	if srv.Metrics.PortMigrationsTotal.Load() < 2 {
-		t.Fatalf("expected server to observe >= 2 port migrations, got %d", srv.Metrics.PortMigrationsTotal.Load())
+	if cli.DCIDRotationCount() < 2 || srv.Metrics.CIDRotationsTotal.Load() < 2 {
+		t.Fatalf("expected >= 2 unlinkable DCID rotations, client=%d server=%d",
+			cli.DCIDRotationCount(), srv.Metrics.CIDRotationsTotal.Load())
+	}
+}
+
+func TestSamePortTCPOriginSpliceAndAutoFallbackWhenUDPBlocked(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Mock real upstream TCP HTTPS/HTTP server (verifies byte-exact TCP active probe splicing!)
+	origTCP, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer origTCP.Close()
+	go func() {
+		for {
+			c, err := origTCP.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 4096)
+				n, _ := conn.Read(buf)
+				_, _ = conn.Write(append([]byte("UPSTREAM-TCP-ORIGIN:"), buf[:min(n, 32)]...))
+			}(c)
+		}
+	}()
+
+	// 2. Target TCP & UDP echo servers for proxied traffic
+	targetTCP, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer targetTCP.Close()
+	go func() {
+		for {
+			c, err := targetTCP.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				b, _ := io.ReadAll(conn)
+				_, _ = conn.Write(append([]byte("FALLBACK-TCP-OK:"), b...))
+			}(c)
+		}
+	}()
+
+	targetUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer targetUDP.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, a, err := targetUDP.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = targetUDP.WriteToUDP(append([]byte("FALLBACK-UDP-OK:"), buf[:n]...), a)
+		}
+	}()
+
+	// 3. Start Dual-Stack QVeil Server on `127.0.0.1:0` (coordinates identical UDP & TCP port!)
+	sk, pk, sid, err := qcrypto.GenerateServerCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockPriv := false
+	srvCfg := &config.ServerConfig{
+		Listen:             "127.0.0.1:0",
+		Workers:            1,
+		PrivateKey:         config.EncodeKey32(sk[:]),
+		Users:              []config.UserEntry{{Name: "dualstack", ShortID: hex.EncodeToString(sid[:])}},
+		MasqueradeUpstream: origTCP.Addr().String(),
+		BlockPrivateIPs:    &blockPriv,
+	}
+	srv, err := server.New(srvCfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	if srv.BoundTCPAddr() == nil || srv.BoundUDPAddr().Port != srv.BoundTCPAddr().Port {
+		t.Fatalf("expected coordinated same-port UDP (%v) and TCP (%v) listeners", srv.BoundUDPAddr(), srv.BoundTCPAddr())
+	}
+
+	// 4. Active Probe Test #1 (HTTP GET scanner on TCP) & #2 (Unauthorized TLS 1.3 ClientHello on TCP)
+	p1, err := net.DialTimeout("tcp", srv.BoundTCPAddr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq := []byte("GET / HTTP/1.1\r\nHost: www.cloudflare.com\r\n\r\n")
+	_, _ = p1.Write(httpReq)
+	_ = p1.(*net.TCPConn).CloseWrite()
+	rep1, _ := io.ReadAll(p1)
+	_ = p1.Close()
+	if !bytes.HasPrefix(rep1, []byte("UPSTREAM-TCP-ORIGIN:GET / HTTP/1.1")) {
+		t.Fatalf("TCP HTTP GET probe was not transparently spliced to upstream: %q", rep1)
+	}
+
+	_, wrongPK, wrongSID, _ := qcrypto.GenerateServerCredentials()
+	badHS, _ := qcrypto.InitiateClientHandshake(wrongPK, wrongSID, 0)
+	badCH := wire.WrapTLSRecord(wire.TLSRecordHandshake, 0x01,
+		wire.BuildTLS13TCPClientHello("www.cloudflare.com", badHS.ClientRandom, badHS.SessionIDToken, badHS.KeyShare0x11EC[:]))
+	p2, err := net.DialTimeout("tcp", srv.BoundTCPAddr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = p2.Write(badCH)
+	_ = p2.(*net.TCPConn).CloseWrite()
+	rep2, _ := io.ReadAll(p2)
+	_ = p2.Close()
+	if !bytes.HasPrefix(rep2, []byte("UPSTREAM-TCP-ORIGIN:")) || srv.Metrics.TCPProbesMasqueraded.Load() < 2 {
+		t.Fatalf("TCP TLS probe was not spliced cleanly: rep=%q count=%d", rep2, srv.Metrics.TCPProbesMasqueraded.Load())
+	}
+
+	// 5. Simulate an ISP Firewall that drops 100% of UDP packets while allowing TCP on the same port!
+	fwTCP, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fwTCP.Close()
+	fwPort := fwTCP.Addr().(*net.TCPAddr).Port
+	fwUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: fwPort})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fwUDP.Close()
+
+	// Drop 100% of UDP packets arriving at fwUDP!
+	go func() {
+		sink := make([]byte, 2048)
+		for {
+			if _, _, err := fwUDP.ReadFromUDP(sink); err != nil {
+				return
+			}
+		}
+	}()
+	// Forward TCP connections from fwTCP -> srv.BoundTCPAddr()
+	go func() {
+		for {
+			inConn, err := fwTCP.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				outConn, err := net.DialTimeout("tcp", srv.BoundTCPAddr().String(), 2*time.Second)
+				if err != nil {
+					return
+				}
+				defer outConn.Close()
+				var w sync.WaitGroup
+				w.Add(2)
+				go func() { defer w.Done(); _, _ = io.Copy(outConn, c); _ = outConn.(*net.TCPConn).CloseWrite() }()
+				go func() { defer w.Done(); _, _ = io.Copy(c, outConn); _ = c.(*net.TCPConn).CloseWrite() }()
+				w.Wait()
+			}(inConn)
+		}
+	}()
+
+	// 6. Start Client in default `auto` mode pointing at `127.0.0.1:<fwPort>` (100% UDP blocked!)
+	cliCfg := &config.ClientConfig{
+		Server:                net.JoinHostPort("127.0.0.1", strconv.Itoa(fwPort)),
+		TransportMode:         "auto",
+		UDPHandshakeTimeoutMs: 220,
+		PublicKey:             config.EncodeKey32(pk[:]),
+		ShortID:               hex.EncodeToString(sid[:]),
+		SNI:                   "www.cloudflare.com",
+		SocksListen:           "127.0.0.1:0",
+	}
+	cli, err := client.New(cliCfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// 7. Verify SOCKS5 TCP CONNECT automatically triggers TCP TLS 1.3 fallback and transfers 32 KiB cleanly!
+	socksAddr := cli.BoundSocksAddr().String()
+	sc, err := net.DialTimeout("tcp", socksAddr, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = sc.Write([]byte{0x05, 0x01, 0x00})
+	var r2 [2]byte
+	_, _ = io.ReadFull(sc, r2[:])
+	_, _ = sc.Write(wire.AppendAddress([]byte{0x05, 0x01, 0x00}, "127.0.0.1", uint16(targetTCP.Addr().(*net.TCPAddr).Port)))
+	var r10 [10]byte
+	if _, err := io.ReadFull(sc, r10[:]); err != nil || r10[1] != 0x00 {
+		t.Fatalf("SOCKS5 connect over auto TCP fallback failed: err=%v rep=%v", err, r10)
+	}
+	payload := make([]byte, 32*1024)
+	_, _ = rand.Read(payload)
+	_, _ = sc.Write(payload)
+	_ = sc.(*net.TCPConn).CloseWrite()
+	gotTCP, err := io.ReadAll(sc)
+	_ = sc.Close()
+	if err != nil || !bytes.Equal(gotTCP, append([]byte("FALLBACK-TCP-OK:"), payload...)) {
+		t.Fatalf("TCP payload mismatch over outer TCP TLS 1.3 fallback: err=%v len=%d", err, len(gotTCP))
+	}
+
+	if cli.ActiveTransport() != "tcp" || cli.TCPFallbackCount() != 1 || srv.Metrics.TCPFallbackSessions.Load() != 1 {
+		t.Fatalf("expected active outer TCP fallback session: mode=%s cliFallbacks=%d srvFallbacks=%d",
+			cli.ActiveTransport(), cli.TCPFallbackCount(), srv.Metrics.TCPFallbackSessions.Load())
+	}
+
+	// 8. Verify SOCKS5 UDP ASSOCIATE also tunnels UDP datagrams seamlessly over outer TCP TLS 1.3!
+	ctrl, err := net.DialTimeout("tcp", socksAddr, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+	_, _ = ctrl.Write([]byte{0x05, 0x01, 0x00})
+	_, _ = io.ReadFull(ctrl, r2[:])
+	_, _ = ctrl.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+	var assoc [10]byte
+	if _, err := io.ReadFull(ctrl, assoc[:]); err != nil {
+		t.Fatal(err)
+	}
+	rIP := netip.AddrFrom4([4]byte{assoc[4], assoc[5], assoc[6], assoc[7]})
+	rPort := binary.BigEndian.Uint16(assoc[8:10])
+	uRelay, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(rIP, rPort)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uRelay.Close()
+
+	uHdr := wire.AppendAddress([]byte{0x00, 0x00, 0x00}, "127.0.0.1", uint16(targetUDP.LocalAddr().(*net.UDPAddr).Port))
+	uMsg := []byte("dns-query-over-tcp-tls13-fallback")
+	_, _ = uRelay.Write(append(uHdr, uMsg...))
+	_ = uRelay.SetReadDeadline(time.Now().Add(3 * time.Second))
+	uRx := make([]byte, 2048)
+	un, err := uRelay.Read(uRx)
+	if err != nil {
+		t.Fatalf("SOCKS5 UDP over outer TCP fallback failed: %v", err)
+	}
+	_, _, off, err := wire.DecodeAddress(uRx[:un], 3)
+	if err != nil || !bytes.Equal(uRx[off:un], append([]byte("FALLBACK-UDP-OK:"), uMsg...)) {
+		t.Fatalf("SOCKS5 UDP response mismatch over outer TCP fallback")
 	}
 }

@@ -3,11 +3,37 @@ package wire
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"testing"
 
 	"qveil/internal/config"
 	qcrypto "qveil/internal/crypto"
 )
+
+func extractExtensionOrder(hs []byte) []uint16 {
+	if len(hs) < 42 {
+		return nil
+	}
+	pos := 4 + 2 + 32
+	sidLen := int(hs[pos])
+	pos += 1 + sidLen
+	csLen := int(binary.BigEndian.Uint16(hs[pos : pos+2]))
+	pos += 2 + csLen
+	compLen := int(hs[pos])
+	pos += 1 + compLen
+	extTotal := int(binary.BigEndian.Uint16(hs[pos : pos+2]))
+	pos += 2
+	end := pos + extTotal
+
+	var order []uint16
+	for pos+4 <= end {
+		et := binary.BigEndian.Uint16(hs[pos : pos+2])
+		el := int(binary.BigEndian.Uint16(hs[pos+2 : pos+4]))
+		order = append(order, et)
+		pos += 4 + el
+	}
+	return order
+}
 
 func TestQUICInitialDPIComplianceAndShortHeaderHP(t *testing.T) {
 	_, pk, sid, err := qcrypto.GenerateServerCredentials()
@@ -55,6 +81,100 @@ func TestQUICInitialDPIComplianceAndShortHeaderHP(t *testing.T) {
 	gotCID, gotPN, got0RTT, gotBody, ok := UnpackShortHeader1RTT(nil, pkt, cliHS.ZeroRTTC2S)
 	if !ok || gotCID != dcid || gotPN != 42 || !got0RTT || !bytes.Equal(gotBody, []byte{0x00, 0x01, 0x02, 0x03, 0x04}) {
 		t.Fatalf("short header roundtrip failed")
+	}
+}
+
+func TestChromeJA4GREASEAndExtensionShuffling(t *testing.T) {
+	_, pk, sid, err := qcrypto.GenerateServerCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliHS, err := qcrypto.InitiateClientHandshake(pk, sid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scid [CIDLen]byte
+	_, _ = rand.Read(scid[:])
+
+	firstOrder := extractExtensionOrder(BuildTLS13ClientHello("www.cloudflare.com", cliHS.ClientRandom, cliHS.SessionIDToken, cliHS.KeyShare0x11EC[:], scid[:]))
+	sawShuffled := false
+
+	for i := 0; i < 12; i++ {
+		qch := BuildTLS13ClientHello("www.cloudflare.com", cliHS.ClientRandom, cliHS.SessionIDToken, cliHS.KeyShare0x11EC[:], scid[:])
+		pq, ok := ParseTLS13ClientHello(qch)
+		if !ok || pq.SNI != "www.cloudflare.com" || len(pq.KeyShare0x11EC) != qcrypto.ClientKeyShareLen {
+			t.Fatalf("QUIC ClientHello parse failed on iteration %d", i)
+		}
+		ord := extractExtensionOrder(qch)
+		if len(ord) < 15 {
+			t.Fatalf("expected Chrome-grade >=15 extensions (with GREASE bookends), got %d", len(ord))
+		}
+		// Check leading GREASE (0x?a?a)
+		if (ord[0]&0x0f0f) != 0x0a0a || (ord[len(ord)-1]&0x0f0f) != 0x0a0a {
+			t.Fatalf("expected leading & trailing RFC 8701 GREASE extensions, got 0x%04x / 0x%04x", ord[0], ord[len(ord)-1])
+		}
+		// Strip random GREASE bookends to verify core extension permutation changes
+		if len(ord) == len(firstOrder) {
+			for k := 1; k < len(ord)-1; k++ {
+				if ord[k] != firstOrder[k] {
+					sawShuffled = true
+					break
+				}
+			}
+		}
+
+		tch := BuildTLS13TCPClientHello("www.cloudflare.com", cliHS.ClientRandom, cliHS.SessionIDToken, cliHS.KeyShare0x11EC[:])
+		pt, ok := ParseTLS13ClientHello(tch)
+		if !ok || pt.SNI != "www.cloudflare.com" || len(pt.KeyShare0x11EC) != qcrypto.ClientKeyShareLen {
+			t.Fatalf("TCP TLS ClientHello parse failed on iteration %d", i)
+		}
+	}
+	if !sawShuffled {
+		t.Fatalf("expected Chromium Fisher-Yates extension shuffling across handshakes")
+	}
+}
+
+func TestQUICHandshakeMimicConnIDFramesAndTCPCapture(t *testing.T) {
+	_, pk, sid, _ := qcrypto.GenerateServerCredentials()
+	cliHS, _ := qcrypto.InitiateClientHandshake(pk, sid, 0)
+
+	var dcid, scid, newCID [CIDLen]byte
+	_, _ = rand.Read(dcid[:])
+	_, _ = rand.Read(scid[:])
+	_, _ = rand.Read(newCID[:])
+
+	hsPkt, err := PackQUICHandshakeMimicPacket(dcid[:], scid[:], 0, 1200, cliHS.ZeroRTTC2S)
+	if err != nil || !IsQUICHandshakePacket(hsPkt) {
+		t.Fatalf("expected valid QUIC v1 Long-Header Handshake mimic packet, err=%v", err)
+	}
+
+	var buf []byte
+	buf = AppendNewConnID(buf, 7, newCID)
+	buf = AppendRetireConnID(buf, dcid)
+	frames, err := DecodeFrames(buf, nil)
+	if err != nil || len(frames) != 2 {
+		t.Fatalf("DecodeFrames failed for ConnID frames: err=%v len=%d", err, len(frames))
+	}
+	if frames[0].Type != FTNewConnID || frames[0].Seq != 7 || frames[0].ConnID != newCID {
+		t.Fatalf("FTNewConnID mismatch: %+v", frames[0])
+	}
+	if frames[1].Type != FTRetireConnID || frames[1].ConnID != dcid {
+		t.Fatalf("FTRetireConnID mismatch: %+v", frames[1])
+	}
+
+	// Verify byte-exact capture on non-TLS HTTP probe
+	httpProbe := []byte("GET / HTTP/1.1\r\nHost: www.cloudflare.com\r\n\r\n")
+	hsBody, captured, ok := ReadInitialTLSClientHelloWithCapture(bytes.NewReader(httpProbe))
+	if ok || hsBody != nil || !bytes.Equal(captured[:5], httpProbe[:5]) {
+		t.Fatalf("expected non-TLS HTTP probe rejection with exact prefix capture")
+	}
+
+	// Verify valid TLS ClientHello record capture
+	tch := BuildTLS13TCPClientHello("www.cloudflare.com", cliHS.ClientRandom, cliHS.SessionIDToken, cliHS.KeyShare0x11EC[:])
+	rec := WrapTLSRecord(TLSRecordHandshake, 0x01, tch)
+	hsBody, captured, ok = ReadInitialTLSClientHelloWithCapture(bytes.NewReader(rec))
+	if !ok || !bytes.Equal(hsBody, tch) || !bytes.Equal(captured, rec) {
+		t.Fatalf("expected valid TLS record capture")
 	}
 }
 

@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# QVeil 一键创建代理、随机高位端口与防封锁端口跳跃运维脚本 (专为 yz9999/QVeil 定制)
-# Protocol: qveil/1+h3-pq (Certless Post-Quantum X25519MLKEM768 + HTTP/3 + Port Hopping)
+# QVeil 最高防护版一键部署、低延迟 SNI 自动优选、跳端口换 DCID 与 TCP+UDP 双栈脚本
+# Repository: https://github.com/yz9999/QVeil
+# Protocol  : qveil/1+h3-pq (Strict 1-RTT X25519MLKEM768 + Chrome JA4 + DCID Hop + Dual-Stack)
 #
-# 一键全自动部署（默认启用随机安全主端口 + 随机 4000 端口跳跃段 + 15~40s 随机抖动跳变）：
+# 一键全自动最高防护部署（自动随机高位双栈主端口 + 4000 跳跃端口 + 就近低延迟 SNI 优选）：
 #   curl -fsSL https://raw.githubusercontent.com/yz9999/QVeil/main/install.sh | sudo bash -s -- -y
 #
 # 自定义端口跳跃范围与跳变间隔部署：
 #   curl -fsSL https://raw.githubusercontent.com/yz9999/QVeil/main/install.sh | \
-#     sudo bash -s -- install --hop-range 30000-45000 --hop-int 15-40 -y
+#     sudo bash -s -- install --hop-range 30000-35000 --hop-int 15-40 -y
 #
 # 日常快捷管理命令（安装后已自动注册全局 qveil-ctl）：
-#   sudo qveil-ctl show-uri                  # 查看所有用户的 qveil:// 链接（含端口跳跃参数）
+#   sudo qveil-ctl show-uri                  # 查看所有用户的 qveil:// 链接（含双栈与跳跃参数）
+#   sudo qveil-ctl probe-sni                 # 实测本机到各大 HTTP/3 源站 RTT 并推荐最低延迟 SNI
 #   sudo qveil-ctl set-hop random 15-35      # 一键重新随机更换端口跳跃区间与跳变秒数
-#   sudo qveil-ctl change-port               # 一键更换主监听随机安全高位 UDP 端口
+#   sudo qveil-ctl change-port               # 一键更换主监听随机安全高位 TCP+UDP 双栈端口
 #   sudo qveil-ctl add-user laptop           # 新增用户并通过 SIGHUP 零停机热生效
 #   sudo qveil-ctl del-user laptop           # 吊销用户并零停机热生效
-#   sudo qveil-ctl status                    # 查看运行状态与实时端口迁移统计
+#   sudo qveil-ctl status                    # 查看运行状态与实时跳端口/换 DCID/双栈回退指标
 #   sudo qveil-ctl uninstall                 # 彻底卸载服务、清理端口跳跃转发规则与配置
 # ==============================================================================
 
@@ -29,6 +31,9 @@ RANDOM_PORT_MAX=59999
 
 # 明确屏蔽的高危/常见 Web、CDN、代理、面板、数据库与系统端口集合（此外所有 <1024 特权端口一律屏蔽）
 BLOCKED_PORTS_LIST=" 80 81 443 1080 1088 1194 1433 1521 1701 1723 1883 2049 2052 2053 2082 2083 2086 2087 2095 2096 2375 2376 3000 3128 3306 3389 4500 5000 5060 5432 5672 5900 6379 6443 7000 7890 7891 8000 8008 8080 8081 8088 8181 8443 8880 8888 9000 9090 9091 9100 9200 9443 10000 11211 27017 51820 "
+
+# 候选 HTTP/3 + TLS 1.3 双栈权威源站列表（用于对抗跨层 RTT 差值主动探测指纹）
+SNI_CANDIDATES=("www.cloudflare.com" "www.microsoft.com" "www.apple.com" "dl.google.com" "aws.amazon.com")
 
 PREFIX="${QVEIL_ROOT_PREFIX:-}"
 BIN_DIR="${PREFIX}/usr/local/bin"
@@ -53,6 +58,7 @@ LISTEN_PORT=""
 HOP_RANGE=""
 HOP_INTERVAL="15-40"
 HOP_BACKEND="kernel"
+TRANSPORT_MODE="auto"
 SNI_HOST=""
 PUBLIC_HOST=""
 TX_MBPS="0"
@@ -108,14 +114,15 @@ is_blocked_port() {
   return 1
 }
 
-is_udp_port_in_use() {
+# 同时检查 TCP 与 UDP 端口占用（主监听端口同时承载 UDP HTTP/3 与 TCP TLS 1.3 双栈伪装）
+is_port_in_use() {
   local p="$1"
   if command -v ss >/dev/null 2>&1; then
-    if ss -uln 2>/dev/null | awk '{print $5}' | grep -qE "[:.]${p}$"; then
+    if ss -tuln 2>/dev/null | awk '{print $5}' | grep -qE "[:.]${p}$"; then
       return 0
     fi
   elif command -v netstat >/dev/null 2>&1; then
-    if netstat -uln 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${p}$"; then
+    if netstat -tuln 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${p}$"; then
       return 0
     fi
   fi
@@ -128,7 +135,7 @@ pick_random_safe_port() {
   for (( attempt=0; attempt<64; attempt++ )); do
     rand_num="$(od -An -N2 -tu2 /dev/urandom | tr -d '[:space:]')"
     cand=$(( RANDOM_PORT_MIN + (rand_num % span) ))
-    if ! is_blocked_port "${cand}" && ! is_udp_port_in_use "${cand}"; then
+    if ! is_blocked_port "${cand}" && ! is_port_in_use "${cand}"; then
       printf "%s" "${cand}"
       return 0
     fi
@@ -141,9 +148,41 @@ pick_random_hop_range() {
   local rand_num base_start
   rand_num="$(od -An -N2 -tu2 /dev/urandom | tr -d '[:space:]')"
   base_start=$(( 28000 + (rand_num % 15000) ))
-  # 对齐到整百便于运维查看与安全组填写
   base_start=$(( (base_start / 100) * 100 ))
   printf "%d-%d" "${base_start}" "$(( base_start + 3999 ))"
+}
+
+# 实测本机 VPS 到各大 HTTP/3 + TLS 1.3 权威站点的真实 :443 握手 RTT，自动优选同机房/最低延迟源站
+# 以抵御 NDSS 2025 跨层 RTT 差值（TLS RTT vs TCP SYN RTT）主动探测指纹分析！
+probe_best_local_sni() {
+  local verbose="${1:-0}"
+  local best_host="www.cloudflare.com"
+  local best_us=999999999
+  if ! command -v curl >/dev/null 2>&1; then
+    printf "%s" "${best_host}"
+    return 0
+  fi
+
+  local cand t_sec t_us
+  for cand in "${SNI_CANDIDATES[@]}"; do
+    t_sec="$(curl_get -4 -o /dev/null -s -w '%{time_connect}' --connect-timeout 1 --max-time 2 "https://${cand}" 2>/dev/null || true)"
+    if [[ "${t_sec}" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+      local sec_part="${BASH_REMATCH[1]}"
+      local frac_part="${BASH_REMATCH[2]}000000"
+      frac_part="${frac_part:0:6}"
+      t_us=$(( 10#${sec_part} * 1000000 + 10#${frac_part} ))
+      if (( t_us > 0 )); then
+        if [[ "${verbose}" -eq 1 ]]; then
+          printf "  %-22s TCP :443 RTT = %d.%02d ms\n" "${cand}" "$(( t_us / 1000 ))" "$(( (t_us % 1000) / 10 ))" >&2
+        fi
+        if (( t_us < best_us )); then
+          best_us="${t_us}"
+          best_host="${cand}"
+        fi
+      fi
+    fi
+  done
+  printf "%s" "${best_host}"
 }
 
 validate_hop_range_spec() {
@@ -159,7 +198,6 @@ validate_hop_range_spec() {
   if (( lo < 1024 || hi > 65535 || lo >= hi )); then
     die "端口跳跃范围必须在 1024~65535 之间且起始小于结束（禁止包含 <1024 的 80/443 等端口）"
   fi
-  # 禁止包含 8080/8443 等常见低段 Web 端口区间
   if (( lo <= 10000 && hi >= 8000 )); then
     die "端口跳跃范围 ${spec} 覆盖了 8000~10000 常见 Web/代理屏蔽段（含 8080/8443），请选用 >=20000 的高位区间"
   fi
@@ -193,7 +231,7 @@ resolve_valid_listen_port() {
 
   local ans=""
   while true; do
-    printf "请输入服务端主监听 UDP 端口 (直接回车采用随机安全端口，已屏蔽 80/443/8080 等) [%s]: " "${default_rand}" > /dev/tty
+    printf "请输入服务端主监听 TCP+UDP 双栈端口 (回车采用随机安全端口，已屏蔽 80/443/8080 等) [%s]: " "${default_rand}" > /dev/tty
     read -r ans < /dev/tty || true
     ans="${ans:-${default_rand}}"
     if [[ "${ans}" == "random" || "${ans}" == "rand" ]]; then
@@ -204,8 +242,8 @@ resolve_valid_listen_port() {
       printf "${c_yellow}[WARN]${c_reset} 端口 %s 属于已屏蔽常见端口，请重新输入！\n" "${ans}" > /dev/tty
       continue
     fi
-    if is_udp_port_in_use "${ans}"; then
-      printf "${c_yellow}[WARN]${c_reset} 本机 UDP 端口 %s 已被占用，请更换其他端口！\n" "${ans}" > /dev/tty
+    if is_port_in_use "${ans}"; then
+      printf "${c_yellow}[WARN]${c_reset} 本机端口 %s 已被占用，请更换其他端口！\n" "${ans}" > /dev/tty
       continue
     fi
     printf "%s" "${ans}"
@@ -335,7 +373,7 @@ urlencode_tag() {
 }
 
 build_uri() {
-  local pubkey="$1" host="$2" port="$3" sni="$4" sid="$5" fec="$6" tx="$7" hop_r="$8" hop_i="$9" tag="${10}"
+  local pubkey="$1" host="$2" port="$3" sni="$4" sid="$5" fec="$6" tx="$7" hop_r="$8" hop_i="$9" mode_v="${10}" tag="${11}"
   local fmt_host enc_tag query
   fmt_host="$(format_uri_host "${host}")"
   enc_tag="$(urlencode_tag "${tag}")"
@@ -343,7 +381,7 @@ build_uri() {
   if [[ -n "${hop_r}" && "${hop_r}" != "off" && "${hop_r}" != "none" ]]; then
     query="${query}&hop=${hop_r}&hop_int=${hop_i:-15-40}"
   fi
-  query="${query}&sid=${sid}&sni=${sni}"
+  query="${query}&mode=${mode_v:-auto}&sid=${sid}&sni=${sni}"
   if [[ -n "${tx}" && "${tx}" != "0" && "${tx}" != "0.0" ]]; then
     query="${query}&tx_mbps=${tx}"
   fi
@@ -396,8 +434,7 @@ build_from_github_source_fallback() {
   go_bin="$(ensure_go_124_or_temp "${work_tmp}")"
   (
     cd "${work_tmp}/src"
-    HOME="${work_tmp}" GOTMPDIR="${work_tmp}/gotmp" GOCACHE="${work_tmp}/gocache" GOPATH="${work_tmp}/gopath" \
-      mkdir -p "${work_tmp}/gotmp" && \
+    mkdir -p "${work_tmp}/gotmp"
     HOME="${work_tmp}" GOTMPDIR="${work_tmp}/gotmp" GOCACHE="${work_tmp}/gocache" GOPATH="${work_tmp}/gopath" \
       CGO_ENABLED=0 "${go_bin}" build -trimpath -ldflags="-s -w -buildid=" -o "${SERVER_BIN}" ./cmd/qveil-server
     HOME="${work_tmp}" GOTMPDIR="${work_tmp}/gotmp" GOCACHE="${work_tmp}/gocache" GOPATH="${work_tmp}/gopath" \
@@ -487,7 +524,6 @@ install_binaries() {
   build_from_github_source_fallback "${work_tmp}"
 }
 
-# 清理 nftables / iptables 端口跳跃 PREROUTING REDIRECT 规则（独立命名空间，绝不影响本机其他规则）
 clear_hop_redirect_rules() {
   if [[ "${SKIP_SYSTEMD}" -ne 0 || -n "${PREFIX}" ]]; then
     return 0
@@ -504,7 +540,6 @@ clear_hop_redirect_rules() {
   done
 }
 
-# 配置内核级端口跳跃 PREROUTING REDIRECT 转发（成功返回 0；若受限容器无 NAT 权限返回 1 自动回退 Go 原生多端口监听）
 setup_kernel_hop_redirect() {
   local main_port="$1"
   local hop_spec="$2"
@@ -519,7 +554,6 @@ setup_kernel_hop_redirect() {
 
   clear_hop_redirect_rules
 
-  # 优先采用 nftables inet 表（单表同时覆盖 IPv4 + IPv6，排除主端口与黑名单端口 27017/51820）
   if command -v nft >/dev/null 2>&1; then
     if nft -f - >/dev/null 2>&1 << EOF
 table inet qveil_hop {
@@ -536,7 +570,6 @@ EOF
     fi
   fi
 
-  # 回退至 iptables / ip6tables nat PREROUTING
   if command -v iptables >/dev/null 2>&1; then
     if iptables -t nat -N QVEIL_HOP >/dev/null 2>&1 && \
        iptables -t nat -A QVEIL_HOP -p udp --dport "${main_port}" -j RETURN && \
@@ -566,17 +599,19 @@ open_firewall_ports() {
   if [[ "${SKIP_SYSTEMD}" -eq 0 && -z "${PREFIX}" ]]; then
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
       ufw allow "${main_port}/udp" >/dev/null 2>&1 || true
+      ufw allow "${main_port}/tcp" >/dev/null 2>&1 || true
       if [[ "${hop_spec}" =~ ^([0-9]+)-([0-9]+)$ ]]; then
         ufw allow "${BASH_REMATCH[1]}:${BASH_REMATCH[2]}/udp" >/dev/null 2>&1 || true
       fi
-      info "已在 UFW 防火墙放行主端口与跳跃端口段 UDP 流量"
+      info "已在 UFW 放行主端口 TCP+UDP 双栈流量及跳跃端口段 UDP 流量"
     elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
       firewall-cmd --permanent --add-port="${main_port}/udp" >/dev/null 2>&1 || true
+      firewall-cmd --permanent --add-port="${main_port}/tcp" >/dev/null 2>&1 || true
       if [[ "${hop_spec}" =~ ^([0-9]+)-([0-9]+)$ ]]; then
         firewall-cmd --permanent --add-port="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}/udp" >/dev/null 2>&1 || true
       fi
       firewall-cmd --reload >/dev/null 2>&1 || true
-      info "已在 Firewalld 放行主端口与跳跃端口段 UDP 流量"
+      info "已在 Firewalld 放行主端口 TCP+UDP 双栈流量及跳跃端口段 UDP 流量"
     fi
   fi
 }
@@ -584,7 +619,7 @@ open_firewall_ports() {
 apply_kernel_sysctl() {
   mkdir -p "$(dirname "${SYSCTL_FILE}")"
   cat > "${SYSCTL_FILE}" << 'EOF'
-# QVeil High-Throughput QUIC/UDP Kernel Buffer Tuning
+# QVeil High-Throughput QUIC/UDP & TCP Dual-Stack Kernel Buffer Tuning
 net.core.rmem_max = 33554432
 net.core.wmem_max = 33554432
 net.core.rmem_default = 2097152
@@ -606,9 +641,11 @@ write_server_config_file() {
   fi
   cat > "${SERVER_CFG}" << EOF
 {
-  // QVeil Go Post-Quantum HTTP/3 Server Configuration (https://github.com/yz9999/QVeil)
+  // QVeil Maximum-Protection Dual-Stack (UDP HTTP/3 + TCP TLS 1.3) Server Config (https://github.com/yz9999/QVeil)
   "listen": "0.0.0.0:${listen_p}",
-${hop_line}  "workers": 0,
+${hop_line}  "disable_tcp": false,
+  "enable_0rtt": false,
+  "workers": 0,
   "private_key": "${priv_k}",
   "users": [
 ${users_block}
@@ -631,6 +668,7 @@ LISTEN_PORT="${LISTEN_PORT}"
 HOP_RANGE="${HOP_RANGE}"
 HOP_INTERVAL="${HOP_INTERVAL}"
 HOP_BACKEND="${HOP_BACKEND}"
+TRANSPORT_MODE="${TRANSPORT_MODE}"
 SNI_HOST="${SNI_HOST}"
 FEC_MODE="${FEC_MODE}"
 TX_MBPS="${TX_MBPS}"
@@ -643,7 +681,7 @@ write_server_systemd() {
   mkdir -p "${SYSTEMD_DIR}"
   cat > "${SYSTEMD_DIR}/qveil-server.service" << EOF
 [Unit]
-Description=QVeil Go Certless Post-Quantum HTTP/3 Proxy Server (github.com/yz9999/QVeil)
+Description=QVeil Go Certless Post-Quantum Dual-Stack Proxy Server (github.com/yz9999/QVeil)
 After=network-online.target
 Wants=network-online.target
 
@@ -679,6 +717,13 @@ cmd_apply_hop_rules() {
   fi
 }
 
+cmd_probe_sni() {
+  info "正在实测本机 VPS 到候选 HTTP/3 + TLS 1.3 权威源站的网络握手延迟..."
+  local best
+  best="$(probe_best_local_sni 1)"
+  ok "推荐使用跨层 RTT 差值最小的就近伪装源站: ${best}"
+}
+
 cmd_install_server() {
   require_root
   if [[ -n "${LISTEN_PORT}" ]]; then
@@ -690,7 +735,7 @@ cmd_install_server() {
 
   install_binaries
 
-  local detected_ip
+  local detected_ip best_sni
   detected_ip="$(detect_public_ip)"
   PUBLIC_HOST="${PUBLIC_HOST:-$(prompt_default "请输入服务端公网 IP 或绑定的域名" "${detected_ip}")}"
   if [[ -z "${LISTEN_PORT}" ]]; then
@@ -699,7 +744,16 @@ cmd_install_server() {
   if [[ -z "${HOP_RANGE}" ]]; then
     HOP_RANGE="$(resolve_valid_hop_range "")"
   fi
-  SNI_HOST="${SNI_HOST:-$(prompt_default "请输入远端伪装与主动探测透明回源的 HTTP/3 域名 (SNI)" "www.cloudflare.com")}"
+
+  if [[ -z "${SNI_HOST}" || "${SNI_HOST}" == "auto" ]]; then
+    info "正在自动探测离当前 VPS 延迟最低的同区域 HTTP/3 伪装源站 (抗跨层 RTT 指纹分析)..."
+    best_sni="$(probe_best_local_sni 0)"
+    if [[ "${SNI_HOST}" == "auto" ]]; then
+      SNI_HOST="${best_sni}"
+    else
+      SNI_HOST="$(prompt_default "请输入远端伪装与主动探测透明回源的域名 (已自动优选最低 RTT)" "${best_sni}")"
+    fi
+  fi
   TX_MBPS="$(prompt_default "请输入 Brutal 目标带宽 Mbps (0 代表自动 BBR-Lite)" "${TX_MBPS}")"
 
   local keygen_out priv_key pub_key short_id
@@ -715,7 +769,6 @@ cmd_install_server() {
     if setup_kernel_hop_redirect "${LISTEN_PORT}" "${HOP_RANGE}"; then
       HOP_BACKEND="kernel"
     else
-      # 容器环境无 nftables/iptables NAT 权限时，自动降级为 Go 原生 32 端口直接监听池！
       local h_lo="${HOP_RANGE%-*}"
       HOP_RANGE="${h_lo}-$(( h_lo + 31 ))"
       native_hop_cfg="${HOP_RANGE}"
@@ -738,30 +791,31 @@ cmd_install_server() {
   write_server_systemd
 
   local share_uri
-  share_uri="$(build_uri "${pub_key}" "${PUBLIC_HOST}" "${LISTEN_PORT}" "${SNI_HOST}" "${short_id}" "${FEC_MODE}" "${TX_MBPS}" "${HOP_RANGE}" "${HOP_INTERVAL}" "${NODE_TAG}-default")"
+  share_uri="$(build_uri "${pub_key}" "${PUBLIC_HOST}" "${LISTEN_PORT}" "${SNI_HOST}" "${short_id}" "${FEC_MODE}" "${TX_MBPS}" "${HOP_RANGE}" "${HOP_INTERVAL}" "${TRANSPORT_MODE}" "${NODE_TAG}-default")"
   printf "%s\n" "${share_uri}" > "${ETC_DIR}/default-client.uri"
   chmod 0600 "${ETC_DIR}/default-client.uri"
 
-  printf "\n${c_bold}${c_green}==================== QVeil 代理服务端一键部署完成 ====================${c_reset}\n"
+  printf "\n${c_bold}${c_green}==================== QVeil 最高防护版服务端一键部署完成 ====================${c_reset}\n"
   printf "  项目仓库       : https://github.com/%s\n" "${GH_REPO}"
-  printf "  主监听端口     : udp://0.0.0.0:%s (安全随机高位端口，已屏蔽 80/443/8080 等)\n" "${LISTEN_PORT}"
+  printf "  双栈主监听端口 : 0.0.0.0:%s (同时监听 UDP HTTP/3 + TCP TLS 1.3 自动防阻断回退)\n" "${LISTEN_PORT}"
   if [[ "${HOP_RANGE}" != "off" ]]; then
-    printf "  端口跳跃范围   : UDP %s (每 %ss 双端四元组零断流随机跳变, 模式=%s)\n" "${HOP_RANGE}" "${HOP_INTERVAL}" "${HOP_BACKEND}"
+    printf "  端口+DCID 跳跃 : UDP %s (每 %ss 四元组与外部 DCID 同步无关联轮换, 模式=%s)\n" "${HOP_RANGE}" "${HOP_INTERVAL}" "${HOP_BACKEND}"
   else
-    printf "  端口跳跃范围   : 已关闭\n"
+    printf "  端口+DCID 跳跃 : 已关闭\n"
   fi
-  printf "  远端伪装源站   : %s:443 (免域名 / 免自备证书 / 主动探测透明回源)\n" "${SNI_HOST}"
-  printf "  快捷管理命令   : sudo qveil-ctl {show-uri|set-hop|change-port|add-user|del-user|status|uninstall}\n"
-  printf "\n${c_bold}客户端一键连接 URI（含端口跳跃参数）：${c_reset}\n"
+  printf "  后量子安全等级 : Strict 1-RTT Pure PQ (X25519MLKEM768, 零经典早期数据暴露)\n"
+  printf "  就近伪装源站   : %s:443 (Chrome GREASE+扩展洗牌 / TCP+UDP 双栈透明回源)\n" "${SNI_HOST}"
+  printf "  快捷管理命令   : sudo qveil-ctl {show-uri|probe-sni|set-hop|change-port|add-user|del-user|status|uninstall}\n"
+  printf "\n${c_bold}客户端一键连接 URI（含自动双栈回退与跳端口换 DCID 参数）：${c_reset}\n"
   printf "  ${c_cyan}%s${c_reset}\n\n" "${share_uri}"
-  printf "${c_bold}客户端启动命令（提供本地 SOCKS5 TCP + UDP 127.0.0.1:1080）：${c_reset}\n"
+  printf "${c_bold}客户端启动命令（本地统一 SOCKS5 TCP + UDP 127.0.0.1:1080）：${c_reset}\n"
   printf "  ./qveil-client -u \"%s\" --socks 127.0.0.1:1080\n" "${share_uri}"
   if [[ "${HOP_RANGE}" != "off" ]]; then
-    printf "\n${c_yellow}提示：若云服务器有安全组，请放行入站 UDP 主端口 %s 与跳跃端口段 %s${c_reset}\n" "${LISTEN_PORT}" "${HOP_RANGE}"
+    printf "\n${c_yellow}提示：若云服务器有安全组，请放行入站 TCP+UDP 主端口 %s 以及入站 UDP 跳跃端口段 %s${c_reset}\n" "${LISTEN_PORT}" "${HOP_RANGE}"
   else
-    printf "\n${c_yellow}提示：若云服务器有安全组，请放行入站 UDP 端口 %s${c_reset}\n" "${LISTEN_PORT}"
+    printf "\n${c_yellow}提示：若云服务器有安全组，请放行入站 TCP+UDP 端口 %s${c_reset}\n" "${LISTEN_PORT}"
   fi
-  printf "${c_bold}${c_green}======================================================================${c_reset}\n"
+  printf "${c_bold}${c_green}============================================================================${c_reset}\n"
 }
 
 extract_priv_key() {
@@ -813,7 +867,7 @@ cmd_set_hop() {
   if [[ "${SKIP_SYSTEMD}" -eq 0 && -z "${PREFIX}" && "${HOP_BACKEND}" == "native" ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet qveil-server; then
     systemctl restart qveil-server
   fi
-  ok "端口跳跃配置已更新: 范围=${HOP_RANGE}, 跳变间隔=${HOP_INTERVAL}s (模式=${HOP_BACKEND})"
+  ok "端口+DCID 跳跃配置已更新: 范围=${HOP_RANGE}, 跳变间隔=${HOP_INTERVAL}s (模式=${HOP_BACKEND})"
   cmd_show_uri
 }
 
@@ -844,7 +898,7 @@ cmd_change_port() {
     systemctl restart qveil-server
   fi
 
-  ok "主监听 UDP 端口已从 ${old_port} 切换至安全端口 ${LISTEN_PORT}"
+  ok "双栈主监听端口已从 ${old_port} 切换至安全端口 ${LISTEN_PORT}"
   cmd_show_uri
 }
 
@@ -856,8 +910,8 @@ cmd_show_uri() {
   local pub_key
   pub_key="$(tr -d '[:space:]' < "${PUBKEY_FILE}")"
 
-  printf "${c_bold}当前已授权客户端链接列表 (主端口=%s, 跳跃段=%s, 间隔=%ss)：${c_reset}\n" \
-    "${LISTEN_PORT}" "${HOP_RANGE:-off}" "${HOP_INTERVAL:-15-40}"
+  printf "${c_bold}当前已授权客户端链接列表 (双栈主端口=%s, 跳跃段=%s, 间隔=%ss, 模式=%s)：${c_reset}\n" \
+    "${LISTEN_PORT}" "${HOP_RANGE:-off}" "${HOP_INTERVAL:-15-40}" "${TRANSPORT_MODE:-auto}"
   awk '
     /"name"[[:space:]]*:/ {
       line=$0; sub(/.*"name"[[:space:]]*:[[:space:]]*"/, "", line); sub(/".*/, "", line); uname=line
@@ -867,7 +921,7 @@ cmd_show_uri() {
       if (uname != "" && sid != "") { print uname "\t" sid; uname=""; sid="" }
     }
   ' "${SERVER_CFG}" | while IFS=$'\t' read -r uname sid; do
-    uri="$(build_uri "${pub_key}" "${PUBLIC_HOST}" "${LISTEN_PORT}" "${SNI_HOST}" "${sid}" "${FEC_MODE}" "${TX_MBPS}" "${HOP_RANGE:-off}" "${HOP_INTERVAL:-15-40}" "${NODE_TAG}-${uname}")"
+    uri="$(build_uri "${pub_key}" "${PUBLIC_HOST}" "${LISTEN_PORT}" "${SNI_HOST}" "${sid}" "${FEC_MODE}" "${TX_MBPS}" "${HOP_RANGE:-off}" "${HOP_INTERVAL:-15-40}" "${TRANSPORT_MODE:-auto}" "${NODE_TAG}-${uname}")"
     printf "  [${c_green}%s${c_reset}] %s\n" "${uname}" "${uri}"
   done
 }
@@ -917,7 +971,7 @@ cmd_add_user() {
   source "${META_FILE}"
   local pub_key uri
   pub_key="$(tr -d '[:space:]' < "${PUBKEY_FILE}")"
-  uri="$(build_uri "${pub_key}" "${PUBLIC_HOST}" "${LISTEN_PORT}" "${SNI_HOST}" "${new_sid}" "${FEC_MODE}" "${TX_MBPS}" "${HOP_RANGE:-off}" "${HOP_INTERVAL:-15-40}" "${NODE_TAG}-${new_user}")"
+  uri="$(build_uri "${pub_key}" "${PUBLIC_HOST}" "${LISTEN_PORT}" "${SNI_HOST}" "${new_sid}" "${FEC_MODE}" "${TX_MBPS}" "${HOP_RANGE:-off}" "${HOP_INTERVAL:-15-40}" "${TRANSPORT_MODE:-auto}" "${NODE_TAG}-${new_user}")"
   printf "\n${c_bold}新增用户 [%s] 连接 URI：${c_reset}\n  ${c_cyan}%s${c_reset}\n" "${new_user}" "${uri}"
 }
 
@@ -988,7 +1042,7 @@ EOF
 
   cat > "${SYSTEMD_DIR}/qveil-client.service" << EOF
 [Unit]
-Description=QVeil Go Local SOCKS5 (TCP + UDP Associate) Tunnel Client with Port Hopping
+Description=QVeil Go Local SOCKS5 (TCP + UDP Associate) Dual-Stack Client
 After=network-online.target
 Wants=network-online.target
 
@@ -1008,7 +1062,7 @@ EOF
     systemctl enable --now qveil-client
     systemctl restart qveil-client
   fi
-  ok "QVeil 本地 SOCKS5 (TCP + UDP, 支持自动端口跳跃) 客户端服务已监听于 socks5://${SOCKS_ADDR}"
+  ok "QVeil 本地 SOCKS5 (TCP + UDP, 支持跳端口换 DCID 与 TCP 自动回退) 客户端服务已监听于 socks5://${SOCKS_ADDR}"
 }
 
 cmd_uninstall() {
@@ -1031,15 +1085,16 @@ print_help() {
   sudo bash install.sh [命令] [选项]
 
 命令:
-  install                          一键安装服务端（默认启用随机主端口 + 随机 4000 端口跳跃段）
+  install                          一键安装服务端（默认随机双栈主端口 + 4000 跳跃端口 + 自动就近低 RTT SNI）
+  probe-sni                        实测本机到候选 HTTP/3 权威站点的握手延迟并推荐最优 SNI
   set-hop [random|<起-止>|off] [秒] 动态修改或重新随机生成端口跳跃区间与跳变秒数（如 15-40）
-  change-port [random|<端口>]       一键更换服务端主监听 UDP 端口
+  change-port [random|<端口>]       一键更换服务端主监听 TCP+UDP 双栈端口
   client                           一键部署本地 SOCKS5 (TCP + UDP) 客户端 systemd 服务
   show-uri                         显示当前所有授权用户的 qveil:// 分享链接
   add-user <用户名>                 新增用户 short_id 并通过 SIGHUP 零停机热生效
   del-user <用户名>                 吊销指定用户并通过 SIGHUP 零停机热生效
   reload                           校验配置并发送 SIGHUP 热重载信号
-  status                           查看服务端 systemd 状态与实时连接/端口迁移指标
+  status                           查看服务端 systemd 状态与跳端口/换 DCID/双栈回退指标
   logs                             实时追踪服务端运行日志
   uninstall                        停止并彻底清理 QVeil 服务、端口跳跃规则与配置文件
 
@@ -1047,19 +1102,20 @@ print_help() {
   --repo <owner/repo>              指定 GitHub 仓库（默认 yz9999/QVeil）
   --version <tag>                  指定 Release 标签版本（默认 latest）
   --host <IP或域名>                 指定生成 qveil:// 链接使用的服务端公网地址（默认自动探测）
-  --port <random|UDP端口>           指定主监听 UDP 端口（默认 random；严禁 <1024 及 80/443/8080 等屏蔽端口）
+  --port <random|端口>              指定主监听 TCP+UDP 双栈端口（默认 random；严禁 <1024 及 80/443/8080 等）
   --hop-range <random|起-止|off>    指定端口跳跃 UDP 范围（默认 random 自动分配 4000 个纯净高位端口）
-  --hop-int <最小秒-最大秒>          客户端双端端口随机跳变间隔（默认 15-40）
-  --sni <域名>                      指定远端伪装与主动探测透明回源的 HTTP/3 域名（默认 www.cloudflare.com）
+  --hop-int <最小秒-最大秒>          客户端双端端口+DCID 随机跳变间隔（默认 15-40）
+  --mode <auto|udp|tcp>            客户端外层传输模式（默认 auto：优先 UDP HTTP/3，受阻自动回退 TCP TLS 1.3）
+  --sni <auto|域名>                 指定伪装与透明回源域名（默认 auto 自动实测优选最低 RTT 源站）
   --tx-mbps <速率>                  Brutal 恒定目标速率 Mbps（默认 0 启用自适应 BBR-Lite）
   --fec <auto|always|off>           自适应异或前向纠错策略（默认 auto）
-  -y, --yes                        全程使用默认值（自动随机主端口 + 随机跳跃段），跳过交互提问
+  -y, --yes                        全程使用默认值跳过交互提问
 EOF
 }
 
 if [[ $# -gt 0 ]]; then
   case "$1" in
-    install|set-hop|change-port|apply-hop-rules|clear-hop-rules|client|show-uri|add-user|del-user|reload|status|logs|uninstall|help|-h|--help)
+    install|probe-sni|set-hop|change-port|apply-hop-rules|clear-hop-rules|client|show-uri|add-user|del-user|reload|status|logs|uninstall|help|-h|--help)
       ACTION="$1"
       shift
       ;;
@@ -1076,6 +1132,7 @@ while [[ $# -gt 0 ]]; do
     --port)       LISTEN_PORT="$2"; LISTEN_PORT_ARG="$2"; shift 2 ;;
     --hop-range)  HOP_RANGE="$2"; shift 2 ;;
     --hop-int)    HOP_INTERVAL="$2"; shift 2 ;;
+    --mode)       TRANSPORT_MODE="$2"; shift 2 ;;
     --sni)        SNI_HOST="$2"; shift 2 ;;
     --tx-mbps)    TX_MBPS="$2"; shift 2 ;;
     --fec)        FEC_MODE="$2"; shift 2 ;;
@@ -1090,6 +1147,7 @@ done
 
 case "${ACTION}" in
   install)          cmd_install_server ;;
+  probe-sni)        cmd_probe_sni ;;
   set-hop)          cmd_set_hop "${POSITIONAL[0]:-random}" "${POSITIONAL[1]:-}" ;;
   change-port)      cmd_change_port "${POSITIONAL[0]:-}" ;;
   apply-hop-rules)  cmd_apply_hop_rules ;;

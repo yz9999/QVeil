@@ -1,10 +1,15 @@
 {
-  // Primary UDP listen address (recommended: safe random high port in 20000..59999).
+  // Primary dual-stack (UDP HTTP/3 + TCP TLS 1.3) listen address (recommended: safe random high port in 20000..59999).
   "listen": "0.0.0.0:38492",
 
-  // Optional native multi-port UDP bind range/list (e.g. "32000-32031") when kernel nftables/iptables REDIRECT is unavailable.
-  // On Linux VPS, `install.sh` configures zero-overhead nftables/iptables PREROUTING REDIRECT across 4000+ ports automatically.
+  // Optional native multi-port UDP bind range/list when kernel nftables/iptables REDIRECT is unavailable.
   // "hop_ports": "32000-32031",
+
+  // Keep false so the primary port simultaneously accepts outer TCP TLS 1.3 fallback & splices TCP probes to upstream!
+  "disable_tcp": false,
+
+  // Keep false for Strict 1-RTT Pure Post-Quantum Forward Secrecy (every application byte encrypted under X25519MLKEM768).
+  "enable_0rtt": false,
 
   "workers": 0,
   "private_key": "REPLACE_WITH_32_BYTE_BASE64URL_PRIVATE_KEY",

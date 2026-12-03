@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	mathrand "math/rand/v2"
 
 	qcrypto "qveil/internal/crypto"
 )
@@ -16,8 +17,27 @@ const (
 	QUICv1Version          uint32 = 0x00000001
 	TLSGroupX25519MLKEM768 uint16 = 0x11EC
 	TLSGroupX25519         uint16 = 0x001D
+	TLSGroupSecp256r1      uint16 = 0x0017
+	TLSGroupSecp384r1      uint16 = 0x0018
 	CIDLen                        = 8
 )
+
+// RFC 8701 GREASE code points shared across cipher suites, groups, versions, and extensions.
+var tlsGREASETable = [16]uint16{
+	0x0a0a, 0x1a1a, 0x2a2a, 0x3a3a,
+	0x4a4a, 0x5a5a, 0x6a6a, 0x7a7a,
+	0x8a8a, 0x9a9a, 0xaaaa, 0xbaba,
+	0xcaca, 0xdada, 0xeaea, 0xfafa,
+}
+
+func randomGREASE(exclude uint16) uint16 {
+	for {
+		g := tlsGREASETable[mathrand.IntN(len(tlsGREASETable))]
+		if g != exclude {
+			return g
+		}
+	}
+}
 
 // RFC 9001 Section 5.2 standard QUIC v1 Initial salt: 0x38762cf7f55934b34d179ae6a4c80cadccbb7f0a.
 var quicV1InitialSalt = []byte{
@@ -60,11 +80,28 @@ func quicInitialKeys(dcid []byte, roleLabel string) (key, iv, hp []byte, err err
 	return key, iv, hp, nil
 }
 
-// BuildTLS13ClientHello constructs an authentic TLS 1.3 ClientHello with ALPN `h3` & `0x11EC` key_share.
+// BuildTLS13ClientHello constructs a Chrome-grade HTTP/3 QUIC TLS 1.3 ClientHello
+// featuring RFC 8701 GREASE, Chromium extension set, and Fisher-Yates extension shuffling.
 func BuildTLS13ClientHello(sni string, clientRandom [32]byte, sessionID [32]byte, keyShare []byte, scid []byte) []byte {
+	return buildClientHelloInternal(sni, clientRandom, sessionID, keyShare, scid, true)
+}
+
+// BuildTLS13TCPClientHello constructs a Chrome-grade HTTPS (TCP/TLS 1.3 h2+http/1.1) ClientHello
+// with GREASE and extension shuffling (omitting QUIC-only transport parameters).
+func BuildTLS13TCPClientHello(sni string, clientRandom [32]byte, sessionID [32]byte, keyShare []byte) []byte {
+	return buildClientHelloInternal(sni, clientRandom, sessionID, keyShare, nil, false)
+}
+
+func buildClientHelloInternal(sni string, clientRandom [32]byte, sessionID [32]byte, keyShare []byte, scid []byte, isQUIC bool) []byte {
 	sniBytes := []byte(sni)
 
-	// Ext 0x0000: server_name
+	gCipher := randomGREASE(0)
+	gExtLead := randomGREASE(0)
+	gExtTrail := randomGREASE(gExtLead)
+	gGroup := randomGREASE(0)
+	gVer := randomGREASE(0)
+
+	// 1. server_name (0x0000)
 	extSNI := make([]byte, 0, 9+len(sniBytes))
 	extSNI = binary.BigEndian.AppendUint16(extSNI, 0x0000)
 	extSNI = binary.BigEndian.AppendUint16(extSNI, uint16(len(sniBytes)+5))
@@ -73,67 +110,193 @@ func BuildTLS13ClientHello(sni string, clientRandom [32]byte, sessionID [32]byte
 	extSNI = binary.BigEndian.AppendUint16(extSNI, uint16(len(sniBytes)))
 	extSNI = append(extSNI, sniBytes...)
 
-	// Ext 0x0010: ALPN ("h3")
-	extALPN := []byte{0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 'h', '3'}
+	// 2. extended_master_secret (0x0017)
+	extEMS := []byte{0x00, 0x17, 0x00, 0x00}
 
-	// Ext 0x002b: supported_versions (TLS 1.3 = 0x0304)
-	extVers := []byte{0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04}
+	// 3. renegotiation_info (0xff01)
+	extReneg := []byte{0xff, 0x01, 0x00, 0x01, 0x00}
 
-	// Ext 0x000a: supported_groups (0x11ec, 0x001d)
-	extGroups := []byte{0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x11, 0xec, 0x00, 0x1d}
+	// 4. supported_groups (0x000a): GREASE + X25519MLKEM768 + X25519 + secp256r1 + secp384r1
+	extGroups := make([]byte, 0, 16)
+	extGroups = binary.BigEndian.AppendUint16(extGroups, 0x000a)
+	extGroups = binary.BigEndian.AppendUint16(extGroups, 12)
+	extGroups = binary.BigEndian.AppendUint16(extGroups, 10)
+	extGroups = binary.BigEndian.AppendUint16(extGroups, gGroup)
+	extGroups = binary.BigEndian.AppendUint16(extGroups, TLSGroupX25519MLKEM768)
+	extGroups = binary.BigEndian.AppendUint16(extGroups, TLSGroupX25519)
+	extGroups = binary.BigEndian.AppendUint16(extGroups, TLSGroupSecp256r1)
+	extGroups = binary.BigEndian.AppendUint16(extGroups, TLSGroupSecp384r1)
 
-	// Ext 0x000d: signature_algorithms
-	extSig := []byte{0x00, 0x0d, 0x00, 0x08, 0x00, 0x06, 0x04, 0x03, 0x08, 0x04, 0x08, 0x07}
+	// 5. ec_point_formats (0x000b)
+	extECPF := []byte{0x00, 0x0b, 0x00, 0x02, 0x01, 0x00}
 
-	// Ext 0x002d: psk_key_exchange_modes (psk_dhe_ke = 1)
+	// 6. ALPN (0x0010): "h3" for QUIC, "h2" + "http/1.1" for TCP TLS
+	var extALPN []byte
+	if isQUIC {
+		extALPN = []byte{0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 'h', '3'}
+	} else {
+		alpnList := []byte{0x02, 'h', '2', 0x08, 'h', 't', 't', 'p', '/', '1', '.', '1'}
+		extALPN = make([]byte, 0, 6+len(alpnList))
+		extALPN = binary.BigEndian.AppendUint16(extALPN, 0x0010)
+		extALPN = binary.BigEndian.AppendUint16(extALPN, uint16(2+len(alpnList)))
+		extALPN = binary.BigEndian.AppendUint16(extALPN, uint16(len(alpnList)))
+		extALPN = append(extALPN, alpnList...)
+	}
+
+	// 7. status_request / OCSP stapling (0x0005)
+	extOCSP := []byte{0x00, 0x05, 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00}
+
+	// 8. signature_algorithms (0x000d): Chromium's standard 8 signature schemes
+	extSig := []byte{
+		0x00, 0x0d, 0x00, 0x12, 0x00, 0x10,
+		0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03,
+		0x08, 0x05, 0x05, 0x01, 0x08, 0x06, 0x08, 0x07,
+	}
+
+	// 9. psk_key_exchange_modes (0x002d)
 	extPSKMode := []byte{0x00, 0x2d, 0x00, 0x02, 0x01, 0x01}
 
-	// Ext 0x0039: quic_transport_parameters (initial_max_data, initial_max_streams_bidi, max_datagram_frame_size, initial_scid)
-	tp := make([]byte, 0, 32)
-	tp = AppendVarint(tp, 0x04)
-	tp = AppendVarint(tp, 4)
-	tp = binary.BigEndian.AppendUint32(tp, 0x80000000|1048576)
-	tp = AppendVarint(tp, 0x08)
-	tp = AppendVarint(tp, 2)
-	tp = binary.BigEndian.AppendUint16(tp, 0x4000|256)
-	tp = AppendVarint(tp, 0x20)
-	tp = AppendVarint(tp, 4)
-	tp = binary.BigEndian.AppendUint32(tp, 0x80000000|65535)
-	tp = AppendVarint(tp, 0x0f)
-	tp = AppendVarint(tp, uint64(len(scid)))
-	tp = append(tp, scid...)
+	// 10. supported_versions (0x002b): GREASE + TLS 1.3 (0x0304) + TLS 1.2 (0x0303 on TCP)
+	var extVers []byte
+	if isQUIC {
+		extVers = make([]byte, 0, 9)
+		extVers = binary.BigEndian.AppendUint16(extVers, 0x002b)
+		extVers = binary.BigEndian.AppendUint16(extVers, 5)
+		extVers = append(extVers, 4)
+		extVers = binary.BigEndian.AppendUint16(extVers, gVer)
+		extVers = binary.BigEndian.AppendUint16(extVers, 0x0304)
+	} else {
+		extVers = make([]byte, 0, 11)
+		extVers = binary.BigEndian.AppendUint16(extVers, 0x002b)
+		extVers = binary.BigEndian.AppendUint16(extVers, 7)
+		extVers = append(extVers, 6)
+		extVers = binary.BigEndian.AppendUint16(extVers, gVer)
+		extVers = binary.BigEndian.AppendUint16(extVers, 0x0304)
+		extVers = binary.BigEndian.AppendUint16(extVers, 0x0303)
+	}
 
-	extTP := make([]byte, 0, 4+len(tp))
-	extTP = binary.BigEndian.AppendUint16(extTP, 0x0039)
-	extTP = binary.BigEndian.AppendUint16(extTP, uint16(len(tp)))
-	extTP = append(extTP, tp...)
+	// 11. compress_certificate (0x001b): Brotli (0x0002)
+	extCompCert := []byte{0x00, 0x1b, 0x00, 0x03, 0x02, 0x00, 0x02}
 
-	// Ext 0x0033: key_share (0x11EC)
-	extKS := make([]byte, 0, 10+len(keyShare))
+	// 12. application_settings / ALPS (0x44cd): Chromium HTTP/3 or HTTP/2 ALPS
+	var extALPS []byte
+	if isQUIC {
+		extALPS = []byte{0x44, 0xcd, 0x00, 0x05, 0x00, 0x03, 0x02, 'h', '3'}
+	} else {
+		extALPS = []byte{0x44, 0xcd, 0x00, 0x05, 0x00, 0x03, 0x02, 'h', '2'}
+	}
+
+	// 13. key_share (0x0033): GREASE 1-byte share + 0x11EC (1216B X25519MLKEM768)
+	ksBodyLen := 4 + 1 + 4 + len(keyShare)
+	extKS := make([]byte, 0, 6+ksBodyLen)
 	extKS = binary.BigEndian.AppendUint16(extKS, 0x0033)
-	extKS = binary.BigEndian.AppendUint16(extKS, uint16(len(keyShare)+6))
-	extKS = binary.BigEndian.AppendUint16(extKS, uint16(len(keyShare)+4))
+	extKS = binary.BigEndian.AppendUint16(extKS, uint16(2+ksBodyLen))
+	extKS = binary.BigEndian.AppendUint16(extKS, uint16(ksBodyLen))
+	extKS = binary.BigEndian.AppendUint16(extKS, gGroup)
+	extKS = binary.BigEndian.AppendUint16(extKS, 1)
+	extKS = append(extKS, 0x00)
 	extKS = binary.BigEndian.AppendUint16(extKS, TLSGroupX25519MLKEM768)
 	extKS = binary.BigEndian.AppendUint16(extKS, uint16(len(keyShare)))
 	extKS = append(extKS, keyShare...)
 
-	exts := make([]byte, 0, len(extSNI)+len(extALPN)+len(extVers)+len(extGroups)+len(extSig)+len(extPSKMode)+len(extTP)+len(extKS))
-	exts = append(exts, extSNI...)
-	exts = append(exts, extALPN...)
-	exts = append(exts, extVers...)
-	exts = append(exts, extGroups...)
-	exts = append(exts, extSig...)
-	exts = append(exts, extPSKMode...)
-	exts = append(exts, extTP...)
-	exts = append(exts, extKS...)
+	coreExts := [][]byte{
+		extSNI, extEMS, extReneg, extGroups, extECPF, extALPN,
+		extOCSP, extSig, extPSKMode, extVers, extCompCert, extALPS, extKS,
+	}
 
-	body := make([]byte, 0, 2+32+1+32+8+2+2+len(exts))
+	if isQUIC {
+		// 14. quic_transport_parameters (0x0039) with RFC 9000 §18.1 GREASE parameter
+		tp := make([]byte, 0, 64)
+		tp = AppendVarint(tp, 0x01) // max_idle_timeout = 30000ms
+		tp = AppendVarint(tp, 2)
+		tp = binary.BigEndian.AppendUint16(tp, 0x4000|30000)
+		tp = AppendVarint(tp, 0x03) // max_udp_payload_size = 1472
+		tp = AppendVarint(tp, 2)
+		tp = binary.BigEndian.AppendUint16(tp, 0x4000|1472)
+		tp = AppendVarint(tp, 0x04) // initial_max_data = 15728640
+		tp = AppendVarint(tp, 4)
+		tp = binary.BigEndian.AppendUint32(tp, 0x80000000|15728640)
+		tp = AppendVarint(tp, 0x05) // initial_max_stream_data_bidi_local = 6291456
+		tp = AppendVarint(tp, 4)
+		tp = binary.BigEndian.AppendUint32(tp, 0x80000000|6291456)
+		tp = AppendVarint(tp, 0x06) // initial_max_stream_data_bidi_remote = 6291456
+		tp = AppendVarint(tp, 4)
+		tp = binary.BigEndian.AppendUint32(tp, 0x80000000|6291456)
+		tp = AppendVarint(tp, 0x08) // initial_max_streams_bidi = 100
+		tp = AppendVarint(tp, 2)
+		tp = binary.BigEndian.AppendUint16(tp, 0x4000|100)
+		tp = AppendVarint(tp, 0x09) // initial_max_streams_uni = 100
+		tp = AppendVarint(tp, 2)
+		tp = binary.BigEndian.AppendUint16(tp, 0x4000|100)
+		tp = AppendVarint(tp, 0x0e) // active_connection_id_limit = 8
+		tp = AppendVarint(tp, 1)
+		tp = append(tp, 0x08)
+		tp = AppendVarint(tp, 0x20) // max_datagram_frame_size = 65535
+		tp = AppendVarint(tp, 4)
+		tp = binary.BigEndian.AppendUint32(tp, 0x80000000|65535)
+		tp = AppendVarint(tp, 0x0f) // initial_source_connection_id
+		tp = AppendVarint(tp, uint64(len(scid)))
+		tp = append(tp, scid...)
+		// GREASE transport parameter: 27 + 31 * N
+		greaseTP := uint64(27 + 31*(1+mathrand.IntN(60)))
+		tp = AppendVarint(tp, greaseTP)
+		tp = AppendVarint(tp, 1)
+		tp = append(tp, 0x00)
+
+		extTP := make([]byte, 0, 4+len(tp))
+		extTP = binary.BigEndian.AppendUint16(extTP, 0x0039)
+		extTP = binary.BigEndian.AppendUint16(extTP, uint16(len(tp)))
+		extTP = append(extTP, tp...)
+		coreExts = append(coreExts, extTP)
+	}
+
+	// Chromium 110+ Fisher-Yates extension order randomization!
+	mathrand.Shuffle(len(coreExts), func(i, j int) {
+		coreExts[i], coreExts[j] = coreExts[j], coreExts[i]
+	})
+
+	leadGREASE := make([]byte, 4)
+	binary.BigEndian.PutUint16(leadGREASE[:2], gExtLead)
+	trailGREASE := make([]byte, 5)
+	binary.BigEndian.PutUint16(trailGREASE[:2], gExtTrail)
+	binary.BigEndian.PutUint16(trailGREASE[2:4], 1)
+
+	totalExtBytes := len(leadGREASE) + len(trailGREASE)
+	for _, e := range coreExts {
+		totalExtBytes += len(e)
+	}
+	exts := make([]byte, 0, totalExtBytes)
+	exts = append(exts, leadGREASE...)
+	for _, e := range coreExts {
+		exts = append(exts, e...)
+	}
+	exts = append(exts, trailGREASE...)
+
+	var ciphers []byte
+	if isQUIC {
+		// QUIC TLS 1.3 cipher suites: GREASE + 0x1301 + 0x1302 + 0x1303
+		ciphers = make([]byte, 0, 10)
+		ciphers = binary.BigEndian.AppendUint16(ciphers, 8)
+		ciphers = binary.BigEndian.AppendUint16(ciphers, gCipher)
+		ciphers = append(ciphers, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03)
+	} else {
+		// Chrome HTTPS TCP cipher suites: GREASE + TLS 1.3 + ECDHE TLS 1.2 suites
+		ciphers = make([]byte, 0, 22)
+		ciphers = binary.BigEndian.AppendUint16(ciphers, 20)
+		ciphers = binary.BigEndian.AppendUint16(ciphers, gCipher)
+		ciphers = append(ciphers,
+			0x13, 0x01, 0x13, 0x02, 0x13, 0x03,
+			0xc0, 0x2b, 0xc0, 0x2f, 0xc0, 0x2c, 0xc0, 0x30,
+			0xcc, 0xa9, 0xcc, 0xa8,
+		)
+	}
+
+	body := make([]byte, 0, 2+32+1+32+len(ciphers)+2+2+len(exts))
 	body = append(body, 0x03, 0x03)
 	body = append(body, clientRandom[:]...)
 	body = append(body, 32)
 	body = append(body, sessionID[:]...)
-	// CipherSuites: TLS_AES_128_GCM_SHA256 (0x1301), TLS_AES_256_GCM_SHA384 (0x1302), TLS_CHACHA20_POLY1305_SHA256 (0x1303)
-	body = append(body, 0x00, 0x06, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03)
+	body = append(body, ciphers...)
 	body = append(body, 0x01, 0x00)
 	body = binary.BigEndian.AppendUint16(body, uint16(len(exts)))
 	body = append(body, exts...)
@@ -155,7 +318,7 @@ type ParsedClientHello struct {
 	KeyShare0x11EC []byte
 }
 
-// ParseTLS13ClientHello parses a reassembled TLS 1.3 ClientHello from CRYPTO frames.
+// ParseTLS13ClientHello parses a reassembled TLS 1.3 ClientHello (tolerating arbitrary extension order & GREASE).
 func ParseTLS13ClientHello(hs []byte) (*ParsedClientHello, bool) {
 	if len(hs) < 42 || hs[0] != 0x01 {
 		return nil, false
@@ -333,12 +496,12 @@ func PackQUICInitialPacket(
 		return nil, err
 	}
 	payload := make([]byte, 0, 10+len(cryptoChunk))
-	payload = append(payload, 0x06) // CRYPTO frame
+	payload = append(payload, 0x06)
 	payload = AppendVarint(payload, cryptoOffset)
 	payload = AppendVarint(payload, uint64(len(cryptoChunk)))
 	payload = append(payload, cryptoChunk...)
 
-	const firstByte byte = 0xC1 // Long Header | Fixed | Initial(00) | PN_Len=2B(01)
+	const firstByte byte = 0xC1
 	var pnBytes [2]byte
 	binary.BigEndian.PutUint16(pnBytes[:], pktNum)
 
@@ -349,7 +512,7 @@ func PackQUICInitialPacket(
 	hdrPrefix = append(hdrPrefix, dcid...)
 	hdrPrefix = append(hdrPrefix, byte(len(scid)))
 	hdrPrefix = append(hdrPrefix, scid...)
-	hdrPrefix = append(hdrPrefix, 0x00) // Token length = 0
+	hdrPrefix = append(hdrPrefix, 0x00)
 
 	provisional := len(hdrPrefix) + 2 + 2 + len(payload) + 16
 	padLen := 0
@@ -392,7 +555,7 @@ func PackQUICInitialPacket(
 		return nil, err
 	}
 	var mask [16]byte
-	hpBlk.Encrypt(mask[:], ciphertext[2:18]) // 4 bytes past pn_offset (PN is 2 bytes)
+	hpBlk.Encrypt(mask[:], ciphertext[2:18])
 
 	out := make([]byte, 0, len(aad)+len(ciphertext))
 	out = append(out, firstByte^(mask[0]&0x0F))
@@ -401,6 +564,64 @@ func PackQUICInitialPacket(
 	out = append(out, pnBytes[0]^mask[1], pnBytes[1]^mask[2])
 	out = append(out, ciphertext...)
 	return out, nil
+}
+
+// PackQUICHandshakeMimicPacket builds an authentic RFC 9000 §17.2.4 QUIC v1 Long-Header Handshake (`0xE0`)
+// packet protected with AES-256-GCM + AES-ECB Header Protection so stateful QUIC DPI observes the
+// expected Server EncryptedExtensions/Certificate/Finished (~2.5KB) & Client Finished (~112B) flight!
+func PackQUICHandshakeMimicPacket(
+	dcid, scid []byte,
+	pktNum uint32,
+	innerPayloadLen int,
+	suite *qcrypto.TrafficCipherSuite,
+) ([]byte, error) {
+	if innerPayloadLen < 24 {
+		innerPayloadLen = 24
+	}
+	const firstByte byte = 0xE3 // Long Header(1) | Fixed(1) | Handshake(10) | Reserved(00) | PN=4B(11)
+	var pnBytes [4]byte
+	binary.BigEndian.PutUint32(pnBytes[:], pktNum)
+
+	hdrPrefix := make([]byte, 0, 6+len(dcid)+len(scid))
+	hdrPrefix = append(hdrPrefix, firstByte)
+	hdrPrefix = binary.BigEndian.AppendUint32(hdrPrefix, QUICv1Version)
+	hdrPrefix = append(hdrPrefix, byte(len(dcid)))
+	hdrPrefix = append(hdrPrefix, dcid...)
+	hdrPrefix = append(hdrPrefix, byte(len(scid)))
+	hdrPrefix = append(hdrPrefix, scid...)
+
+	plain := make([]byte, innerPayloadLen)
+	_, _ = rand.Read(plain)
+
+	remLen := uint16(4 + len(plain) + 16)
+	var lenVarint [2]byte
+	binary.BigEndian.PutUint16(lenVarint[:], 0x4000|remLen)
+
+	aad := make([]byte, 0, len(hdrPrefix)+6)
+	aad = append(aad, hdrPrefix...)
+	aad = append(aad, lenVarint[:]...)
+	aad = append(aad, pnBytes[:]...)
+
+	ciphertext := suite.SealPayload(nil, uint64(0x40000000)+uint64(pktNum), aad, plain)
+	mask, err := suite.HeaderMask(ciphertext[:16]) // 4-byte PN -> sample starts at ciphertext[0:16]
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]byte, 0, len(aad)+len(ciphertext))
+	out = append(out, firstByte^(mask[0]&0x0F))
+	out = append(out, hdrPrefix[1:]...)
+	out = append(out, lenVarint[:]...)
+	for i := 0; i < 4; i++ {
+		out = append(out, pnBytes[i]^mask[1+i])
+	}
+	out = append(out, ciphertext...)
+	return out, nil
+}
+
+// IsQUICHandshakePacket reports whether `datagram` has the QUIC v1 Long-Header Handshake (`1110xxxx`) bit pattern.
+func IsQUICHandshakePacket(datagram []byte) bool {
+	return len(datagram) >= 32 && (datagram[0]&0xF0) == 0xE0 && binary.BigEndian.Uint32(datagram[1:5]) == QUICv1Version
 }
 
 // UnpackedInitialPacket represents a verified & decrypted QUIC v1 Initial packet.
@@ -538,7 +759,6 @@ func PackShortHeader1RTT(dst []byte, dcid8 [CIDLen]byte, pktNum uint32, innerFra
 	if is0RTT {
 		firstByte = 0x47
 	}
-	// Ensure >= 4 bytes plaintext so 4 + 16(GCM tag) >= 20 bytes for RFC 9001 HP sample
 	if len(innerFrames) < 4 {
 		padded := make([]byte, 4)
 		copy(padded, innerFrames)
@@ -606,7 +826,7 @@ func BuildH3PostHandshakeMimicFrames() [][]byte {
 	h3SettingsLen := 42 + int(r[0]%18)
 	nstLen := 236 + int(r[1]%32)
 	return [][]byte{
-		make([]byte, h3SettingsLen), // All-zero PADDING (0x00) frames
+		make([]byte, h3SettingsLen),
 		make([]byte, nstLen),
 	}
 }

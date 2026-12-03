@@ -22,17 +22,20 @@ type UserStats struct {
 
 // ServerMetrics aggregates lock-free server-wide and per-user observability counters.
 type ServerMetrics struct {
-	StartedAt           time.Time
-	HandshakesAccepted  atomic.Uint64
-	PortMigrationsTotal atomic.Uint64
-	ProbesMasqueraded   atomic.Uint64
-	ProbesForwardedPkts atomic.Uint64
-	ACLBlockedTotal     atomic.Uint64
-	ActiveSessions      atomic.Int64
-	ActiveTCPStreams    atomic.Int64
-	ActiveUDPFlows      atomic.Int64
-	TotalTxBytes        atomic.Uint64
-	TotalRxBytes        atomic.Uint64
+	StartedAt            time.Time
+	HandshakesAccepted   atomic.Uint64
+	PortMigrationsTotal  atomic.Uint64
+	CIDRotationsTotal    atomic.Uint64
+	TCPFallbackSessions  atomic.Uint64
+	ProbesMasqueraded    atomic.Uint64
+	TCPProbesMasqueraded atomic.Uint64
+	ProbesForwardedPkts  atomic.Uint64
+	ACLBlockedTotal      atomic.Uint64
+	ActiveSessions       atomic.Int64
+	ActiveTCPStreams     atomic.Int64
+	ActiveUDPFlows       atomic.Int64
+	TotalTxBytes         atomic.Uint64
+	TotalRxBytes         atomic.Uint64
 
 	users sync.Map // map[string]*UserStats
 }
@@ -62,14 +65,17 @@ func StartAdminServer(listenAddr string, m *ServerMetrics, fecRecoveredFn func()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":             "ok",
-			"uptime_sec":         int64(time.Since(m.StartedAt).Seconds()),
-			"active_sessions":    m.ActiveSessions.Load(),
-			"active_tcp_streams": m.ActiveTCPStreams.Load(),
-			"active_udp_flows":   m.ActiveUDPFlows.Load(),
-			"handshakes_total":   m.HandshakesAccepted.Load(),
-			"port_hops_total":    m.PortMigrationsTotal.Load(),
-			"masqueraded_probes": m.ProbesMasqueraded.Load(),
+			"status":               "ok",
+			"uptime_sec":           int64(time.Since(m.StartedAt).Seconds()),
+			"active_sessions":      m.ActiveSessions.Load(),
+			"active_tcp_streams":   m.ActiveTCPStreams.Load(),
+			"active_udp_flows":     m.ActiveUDPFlows.Load(),
+			"handshakes_total":     m.HandshakesAccepted.Load(),
+			"port_hops_total":      m.PortMigrationsTotal.Load(),
+			"cid_rotations_total":  m.CIDRotationsTotal.Load(),
+			"tcp_fallback_total":   m.TCPFallbackSessions.Load(),
+			"masqueraded_probes":   m.ProbesMasqueraded.Load(),
+			"tcp_probes_spliced":   m.TCPProbesMasqueraded.Load(),
 		})
 	})
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
@@ -78,7 +84,10 @@ func StartAdminServer(listenAddr string, m *ServerMetrics, fecRecoveredFn func()
 		fmt.Fprintf(&sb, "qveil_uptime_seconds %d\n", int64(time.Since(m.StartedAt).Seconds()))
 		fmt.Fprintf(&sb, "qveil_handshakes_accepted_total %d\n", m.HandshakesAccepted.Load())
 		fmt.Fprintf(&sb, "qveil_port_migrations_total %d\n", m.PortMigrationsTotal.Load())
+		fmt.Fprintf(&sb, "qveil_cid_rotations_total %d\n", m.CIDRotationsTotal.Load())
+		fmt.Fprintf(&sb, "qveil_tcp_fallback_sessions_total %d\n", m.TCPFallbackSessions.Load())
 		fmt.Fprintf(&sb, "qveil_probes_masqueraded_total %d\n", m.ProbesMasqueraded.Load())
+		fmt.Fprintf(&sb, "qveil_tcp_probes_masqueraded_total %d\n", m.TCPProbesMasqueraded.Load())
 		fmt.Fprintf(&sb, "qveil_probes_forwarded_packets_total %d\n", m.ProbesForwardedPkts.Load())
 		fmt.Fprintf(&sb, "qveil_acl_blocked_total %d\n", m.ACLBlockedTotal.Load())
 		fmt.Fprintf(&sb, "qveil_active_sessions %d\n", m.ActiveSessions.Load())

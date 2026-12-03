@@ -1,4 +1,4 @@
-// Command qveil-server runs the certless post-quantum HTTP/3 QVeil proxy server.
+// Command qveil-server runs the certless post-quantum dual-stack (HTTP/3 UDP + TLS 1.3 TCP) QVeil proxy server.
 package main
 
 import (
@@ -33,10 +33,10 @@ func main() {
 func cmdKeygen(args []string) int {
 	fs := flag.NewFlagSet("keygen", flag.ExitOnError)
 	host := fs.String("host", "YOUR_SERVER_IP", "Public IPv4/IPv6 or hostname for qveil:// URI")
-	port := fs.Int("port", 38492, "Primary public UDP port")
+	port := fs.Int("port", 38492, "Primary public UDP+TCP dual-stack port")
 	hop := fs.String("hop", "", "Optional UDP port-hopping range (e.g. 25000-45000)")
 	hopInt := fs.String("hop-int", "15-40", "Port-hopping interval range in seconds")
-	sni := fs.String("sni", "www.cloudflare.com", "HTTP/3 SNI and masquerade origin hostname")
+	sni := fs.String("sni", "www.cloudflare.com", "HTTP/3 & TLS 1.3 SNI and masquerade origin hostname")
 	tag := fs.String("tag", "QVeil-Go-Node", "Display name in qveil:// URI")
 	_ = fs.Parse(args)
 
@@ -90,20 +90,22 @@ func cmdValidate(args []string) int {
 		fmt.Fprintf(os.Stderr, "INVALID private_key: %v\n", err)
 		return 1
 	}
-	fmt.Printf("OK: listen=%s users=%d masquerade=%s derived_public_key=%s\n",
-		cfg.Listen, len(cfg.Users), cfg.MasqueradeUpstream, config.EncodeKey32(pk[:]))
+	fmt.Printf("OK: listen=%s tcp_fallback=%v strict_1rtt_pq=%v users=%d masquerade=%s derived_public_key=%s\n",
+		cfg.Listen, !cfg.DisableTCP, !cfg.Enable0RTT, len(cfg.Users), cfg.MasqueradeUpstream, config.EncodeKey32(pk[:]))
 	return 0
 }
 
 func cmdRun(args []string) int {
 	fs := flag.NewFlagSet("qveil-server", flag.ExitOnError)
 	cfgPath := fs.String("c", "", "Path to server.jsonc config file")
-	listen := fs.String("listen", "0.0.0.0:38492", "Primary UDP listen address")
+	listen := fs.String("listen", "0.0.0.0:38492", "Primary UDP+TCP dual-stack listen address")
 	hopPorts := fs.String("hop-ports", "", "Optional native multi-port UDP bind range/list (e.g. 30000-30031)")
+	disableTCP := fs.Bool("disable-tcp", false, "Disable same-port TCP TLS 1.3 fallback listener")
+	enable0RTT := fs.Bool("enable-0rtt", false, "Allow 0-RTT early data (default false = Strict 1-RTT Pure PQ)")
 	workers := fs.Int("workers", 0, "SO_REUSEPORT UDP worker count (0 = auto NumCPU up to 8)")
 	privKey := fs.String("private-key", "", "32-byte Base64URL server private key")
 	shortIDs := fs.String("short-ids", "", "Comma-separated 16-hex-char short_ids")
-	masquerade := fs.String("masquerade", "www.cloudflare.com:443", "Real HTTP/3 origin host:port for active probes")
+	masquerade := fs.String("masquerade", "www.cloudflare.com:443", "Real HTTP/3 & TLS 1.3 origin host:port for active probes")
 	txMbps := fs.Float64("tx-mbps", 0, "Brutal target pacing rate in Mbps (0 = auto BBR-Lite)")
 	fecMode := fs.String("fec", "auto", "Adaptive XOR-FEC mode: auto | always | off")
 	admin := fs.String("admin", "", "Optional localhost metrics HTTP listen addr (e.g. 127.0.0.1:9100)")
@@ -135,6 +137,8 @@ func cmdRun(args []string) int {
 		cfg = &config.ServerConfig{
 			Listen:             *listen,
 			HopPorts:           *hopPorts,
+			DisableTCP:         *disableTCP,
+			Enable0RTT:         *enable0RTT,
 			Workers:            *workers,
 			PrivateKey:         *privKey,
 			MasqueradeUpstream: *masquerade,

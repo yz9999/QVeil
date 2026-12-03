@@ -16,8 +16,10 @@ func main() {
 	cfgPath := flag.String("c", "", "Path to client.jsonc config file")
 	uri := flag.String("u", "", "qveil:// shareable server URI")
 	socks := flag.String("socks", "127.0.0.1:1080", "Local SOCKS5 TCP+UDP bind address")
+	mode := flag.String("mode", "", "Override outer transport mode: auto | udp | tcp")
 	hop := flag.String("hop", "", "Override UDP port-hopping spec (e.g. 25000-45000)")
 	hopInt := flag.String("hop-int", "", "Override port-hopping interval in seconds (e.g. 15-40)")
+	enable0RTT := flag.Bool("enable-0rtt", false, "Opt into 0-RTT early data (default false = Strict 1-RTT Pure PQ)")
 	txMbps := flag.Float64("tx-mbps", -1, "Override Brutal upload target Mbps (0 = auto BBR-Lite)")
 	fecMode := flag.String("fec", "", "Override FEC mode: auto | always | off")
 	debugLog := flag.Bool("debug", false, "Enable debug logging")
@@ -50,6 +52,17 @@ func main() {
 		os.Exit(2)
 	}
 
+	if *mode != "" {
+		norm, mErr := config.NormalizeTransportMode(*mode)
+		if mErr != nil {
+			logger.Error("invalid --mode", "err", mErr)
+			os.Exit(1)
+		}
+		cfg.TransportMode = norm
+	}
+	if *enable0RTT {
+		cfg.Enable0RTT = true
+	}
 	if *txMbps >= 0 {
 		cfg.TxMbps = *txMbps
 	}

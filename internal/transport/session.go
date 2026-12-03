@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"encoding/binary"
 	"errors"
 	"io"
 	"math"
@@ -14,12 +15,14 @@ import (
 )
 
 const (
-	EnvPlain              byte = 0x00
-	EnvFECMember          byte = 0x01
-	MaxUDPSlice                = 1120
-	MaxUnackedSegs             = 256
-	maxConnectInitBytes        = 900
-	streamFinLingerTime        = 2 * time.Second
+	EnvPlain           byte = 0x00
+	EnvFECMember       byte = 0x01
+	MaxUDPSlice             = 1120
+	MaxUnackedSegs          = 256
+	maxPending1RTTBlks      = 256
+	maxSparePeerCIDs        = 32
+	maxConnectInitBytes     = 900
+	streamFinLingerTime     = 2 * time.Second
 )
 
 var ErrStreamClosed = errors.New("transport: stream closed")
@@ -37,24 +40,29 @@ type rxSegment struct {
 	synOK bool
 }
 
+type pending1RTTItem struct {
+	frames []byte
+	useFEC bool
+}
+
 // ReliableStream implements `io.ReadWriteCloser` over a multiplexed QVeil session with SACK & Vision shaping.
 type ReliableStream struct {
 	session  *Session
 	streamID uint64
 	shaper   *wire.StreamShaper
 
-	txMu       sync.Mutex
-	txCond     *sync.Cond
-	txNextSeq  uint64
-	txUnacked  map[uint64]*txSegment
-	localFIN   bool
+	txMu      sync.Mutex
+	txCond    *sync.Cond
+	txNextSeq uint64
+	txUnacked map[uint64]*txSegment
+	localFIN  bool
 
-	rxMu        sync.Mutex
-	rxNextSeq   uint64
-	rxOOO       map[uint64]rxSegment
-	rxCh        chan []byte
-	rxUnread    []byte
-	remoteFIN   bool
+	rxMu      sync.Mutex
+	rxNextSeq uint64
+	rxOOO     map[uint64]rxSegment
+	rxCh      chan []byte
+	rxUnread  []byte
+	remoteFIN bool
 
 	connectedOnce sync.Once
 	connectedCh   chan struct{}
@@ -196,7 +204,6 @@ func (st *ReliableStream) Read(p []byte) (int, error) {
 		}
 		return n, nil
 	case <-st.closeCh:
-		// Drain buffered ordered data before returning EOF
 		select {
 		case chunk, ok := <-st.rxCh:
 			if ok && chunk != nil {
@@ -304,7 +311,7 @@ func (st *ReliableStream) drainOOOLocked() {
 		}
 		if seg.fin && !st.remoteFIN {
 			st.remoteFIN = true
-			st.pushRxDataLocked(nil) // nil sentinel signals clean EOF
+			st.pushRxDataLocked(nil)
 		}
 	}
 }
@@ -380,6 +387,14 @@ func (st *ReliableStream) onRxAck(cumSeq uint64, sackMask uint32) {
 	}
 }
 
+func (st *ReliableStream) resetSentTimestamps(now time.Time) {
+	st.txMu.Lock()
+	for _, seg := range st.txUnacked {
+		seg.sentAt = now
+	}
+	st.txMu.Unlock()
+}
+
 func (st *ReliableStream) collectExpiredRTO(now time.Time, baseRTO time.Duration, dst [][]byte) [][]byte {
 	st.txMu.Lock()
 	defer st.txMu.Unlock()
@@ -417,6 +432,7 @@ type SessionConfig struct {
 	PeerDCID       [wire.CIDLen]byte
 	SendUDP        func(pkt []byte)
 	OnTrafficBytes func(txBytes, rxBytes uint64)
+	OnRetireConnID func(cid [wire.CIDLen]byte)
 	C2S0RTT        *qcrypto.TrafficCipherSuite
 	Tx1RTT         *qcrypto.TrafficCipherSuite
 	Rx1RTT         *qcrypto.TrafficCipherSuite
@@ -428,7 +444,7 @@ type SessionConfig struct {
 	FECK           int
 }
 
-// Session multiplexes reliable TCP streams and unreliable UDP datagrams over one QUIC Short-Header context.
+// Session multiplexes reliable TCP streams and unreliable UDP datagrams over QUIC Short-Header 1-RTT packets.
 type Session struct {
 	cfg      SessionConfig
 	cc       *CongestionController
@@ -437,10 +453,16 @@ type Session struct {
 	fecTimer *time.Timer
 	fecMu    sync.Mutex
 
-	suiteMu sync.RWMutex
-	c2s0RTT *qcrypto.TrafficCipherSuite
-	tx1RTT  *qcrypto.TrafficCipherSuite
-	rx1RTT  *qcrypto.TrafficCipherSuite
+	peerDCIDBits  atomic.Uint64
+	spareMu       sync.Mutex
+	sparePeerCIDs [][wire.CIDLen]byte
+	seenCIDSeq    map[uint64]struct{}
+
+	suiteMu     sync.RWMutex
+	c2s0RTT     *qcrypto.TrafficCipherSuite
+	tx1RTT      *qcrypto.TrafficCipherSuite
+	rx1RTT      *qcrypto.TrafficCipherSuite
+	pending1RTT []pending1RTTItem
 
 	hsReadyOnce sync.Once
 	hsReadyCh   chan struct{}
@@ -467,18 +489,20 @@ func NewSession(cfg SessionConfig) *Session {
 		cfg.ShapingSched = wire.ParseShapingSchedule("")
 	}
 	s := &Session{
-		cfg:       cfg,
-		cc:        NewCongestionController(cfg.TargetTxMbps),
-		fecEnc:    NewFECEncoder(cfg.FECK),
-		fecDec:    NewFECDecoder(),
-		c2s0RTT:   cfg.C2S0RTT,
-		tx1RTT:    cfg.Tx1RTT,
-		rx1RTT:    cfg.Rx1RTT,
-		hsReadyCh: make(chan struct{}),
-		streams:   make(map[uint64]*ReliableStream, 16),
-		udpFrag:   make(map[udpFragKey]*udpFragBucket),
-		stopCh:    make(chan struct{}),
+		cfg:        cfg,
+		cc:         NewCongestionController(cfg.TargetTxMbps),
+		fecEnc:     NewFECEncoder(cfg.FECK),
+		fecDec:     NewFECDecoder(),
+		seenCIDSeq: make(map[uint64]struct{}, 16),
+		c2s0RTT:    cfg.C2S0RTT,
+		tx1RTT:     cfg.Tx1RTT,
+		rx1RTT:     cfg.Rx1RTT,
+		hsReadyCh:  make(chan struct{}),
+		streams:    make(map[uint64]*ReliableStream, 16),
+		udpFrag:    make(map[udpFragKey]*udpFragBucket),
+		stopCh:     make(chan struct{}),
 	}
+	s.peerDCIDBits.Store(binary.BigEndian.Uint64(cfg.PeerDCID[:]))
 	s.txPktNum.Store(1)
 	if cfg.IsClient {
 		s.nextStreamID.Store(1)
@@ -505,6 +529,59 @@ func (s *Session) LastActive() time.Time { return time.Unix(0, s.lastActiveNano.
 // FECRecovered returns the count of packets recovered via 0-RTT FEC on this session.
 func (s *Session) FECRecovered() uint64 { return s.fecDec.RecoveredPackets() }
 
+// CurrentPeerDCID returns the currently active outbound 8-byte Destination Connection ID.
+func (s *Session) CurrentPeerDCID() [wire.CIDLen]byte {
+	var out [wire.CIDLen]byte
+	binary.BigEndian.PutUint64(out[:], s.peerDCIDBits.Load())
+	return out
+}
+
+// SpareCIDCount returns the number of unused unlinkable peer Connection IDs currently buffered.
+func (s *Session) SpareCIDCount() int {
+	s.spareMu.Lock()
+	defer s.spareMu.Unlock()
+	return len(s.sparePeerCIDs)
+}
+
+// SendNewConnID transmits an encrypted RFC 9000 §9.5 `FTNewConnID` token to the client so future
+// port hops can simultaneously switch to an unlinkable outer `DCID`.
+func (s *Session) SendNewConnID(seq uint64, cid [wire.CIDLen]byte) {
+	if s.closed.Load() {
+		return
+	}
+	var buf [20]byte
+	fr := wire.AppendNewConnID(buf[:0], seq, cid)
+	s.transmitInnerBlock(fr, false, false)
+}
+
+// RotatePeerDCID switches outbound Short-Header packets to a fresh unlinkable Connection ID from the spare pool.
+func (s *Session) RotatePeerDCID() (oldCID, newCID [wire.CIDLen]byte, rotated bool) {
+	s.spareMu.Lock()
+	if len(s.sparePeerCIDs) == 0 {
+		s.spareMu.Unlock()
+		return oldCID, newCID, false
+	}
+	newCID = s.sparePeerCIDs[0]
+	copy(s.sparePeerCIDs, s.sparePeerCIDs[1:])
+	s.sparePeerCIDs = s.sparePeerCIDs[:len(s.sparePeerCIDs)-1]
+	s.spareMu.Unlock()
+
+	newBits := binary.BigEndian.Uint64(newCID[:])
+	oldBits := s.peerDCIDBits.Swap(newBits)
+	binary.BigEndian.PutUint64(oldCID[:], oldBits)
+	return oldCID, newCID, oldCID != newCID
+}
+
+// SendRetireConnID informs the server that a previously used Connection ID has finished draining and can be retired.
+func (s *Session) SendRetireConnID(oldCID [wire.CIDLen]byte) {
+	if s.closed.Load() {
+		return
+	}
+	var buf [1 + wire.CIDLen]byte
+	fr := wire.AppendRetireConnID(buf[:0], oldCID)
+	s.transmitInnerBlock(fr, false, false)
+}
+
 // ActiveStreamCount returns the current number of open multiplexed TCP streams.
 func (s *Session) ActiveStreamCount() int {
 	s.streamsMu.RLock()
@@ -512,7 +589,7 @@ func (s *Session) ActiveStreamCount() int {
 	return len(s.streams)
 }
 
-// SendPing emits an immediate 1-RTT PING frame (used during QUIC port hopping to update server return path).
+// SendPing emits an immediate 1-RTT PING frame (used during QUIC port+DCID hopping to update server return path).
 func (s *Session) SendPing() {
 	if s.closed.Load() {
 		return
@@ -528,12 +605,22 @@ func (s *Session) SendPing() {
 	s.transmitInnerBlock(p, false, false)
 }
 
-// PromoteTo1RTT installs forward-secret `X25519MLKEM768` 1-RTT keys and emits HTTP/3 mimic frames.
+// PromoteTo1RTT installs forward-secret `X25519MLKEM768` 1-RTT keys, emits HTTP/3 mimic frames,
+// and flushes any frames queued under Strict 1-RTT Pure Post-Quantum mode.
 func (s *Session) PromoteTo1RTT(tx, rx *qcrypto.TrafficCipherSuite, sendH3Mimic bool) {
 	s.suiteMu.Lock()
 	s.tx1RTT = tx
 	s.rx1RTT = rx
+	queued := s.pending1RTT
+	s.pending1RTT = nil
 	s.suiteMu.Unlock()
+
+	now := time.Now()
+	s.streamsMu.RLock()
+	for _, st := range s.streams {
+		st.resetSentTimestamps(now)
+	}
+	s.streamsMu.RUnlock()
 
 	s.hsReadyOnce.Do(func() { close(s.hsReadyCh) })
 	if sendH3Mimic {
@@ -541,9 +628,12 @@ func (s *Session) PromoteTo1RTT(tx, rx *qcrypto.TrafficCipherSuite, sendH3Mimic 
 			s.transmitInnerBlock(mimic, false, false)
 		}
 	}
+	for _, item := range queued {
+		s.transmitInnerBlock(item.frames, false, item.useFEC)
+	}
 }
 
-// OpenStream opens a new client-initiated reliable TCP proxy stream (sending `CONNECT_TCP` in 0-RTT/1-RTT).
+// OpenStream opens a new client-initiated reliable TCP proxy stream.
 func (s *Session) OpenStream(host string, port uint16, initialData []byte) (*ReliableStream, error) {
 	if s.closed.Load() {
 		return nil, ErrStreamClosed
@@ -622,6 +712,22 @@ func (s *Session) transmitInnerBlock(innerFrames []byte, allow0RTT bool, useFEC 
 		if allow0RTT && zeroSuite != nil {
 			suite = zeroSuite
 			is0RTT = true
+		} else if allow0RTT {
+			// Strict 1-RTT Pure Post-Quantum mode: queue early payload until 1-RTT ML-KEM-768 keys are installed!
+			s.suiteMu.Lock()
+			if s.tx1RTT != nil {
+				suite = s.tx1RTT
+				s.suiteMu.Unlock()
+			} else {
+				if len(s.pending1RTT) < maxPending1RTTBlks {
+					s.pending1RTT = append(s.pending1RTT, pending1RTTItem{
+						frames: append([]byte(nil), innerFrames...),
+						useFEC: useFEC,
+					})
+				}
+				s.suiteMu.Unlock()
+				return
+			}
 		} else {
 			return
 		}
@@ -683,8 +789,9 @@ func (s *Session) flushFECTail() {
 
 func (s *Session) sealAndEmit(envelope []byte, suite *qcrypto.TrafficCipherSuite, is0RTT bool) {
 	pn := s.txPktNum.Add(1) - 1
+	dcid := s.CurrentPeerDCID()
 	pktBufPtr := bufpool.GetPacket()
-	wirePkt, err := wire.PackShortHeader1RTT((*pktBufPtr)[:0], s.cfg.PeerDCID, pn, envelope, suite, is0RTT)
+	wirePkt, err := wire.PackShortHeader1RTT((*pktBufPtr)[:0], dcid, pn, envelope, suite, is0RTT)
 	if err != nil {
 		bufpool.PutPacket(pktBufPtr)
 		return
@@ -768,6 +875,21 @@ func (s *Session) processInnerFrames(raw []byte, fromFEC bool) {
 				if rec := s.fecDec.OnParity(fr.FECGroupID, fr.FECGroupK, fr.Data); rec != nil {
 					s.processInnerFrames(rec, true)
 				}
+			}
+
+		case wire.FTNewConnID:
+			if s.cfg.IsClient {
+				s.spareMu.Lock()
+				if _, dup := s.seenCIDSeq[fr.Seq]; !dup && len(s.sparePeerCIDs) < maxSparePeerCIDs {
+					s.seenCIDSeq[fr.Seq] = struct{}{}
+					s.sparePeerCIDs = append(s.sparePeerCIDs, fr.ConnID)
+				}
+				s.spareMu.Unlock()
+			}
+
+		case wire.FTRetireConnID:
+			if !s.cfg.IsClient && s.cfg.OnRetireConnID != nil {
+				s.cfg.OnRetireConnID(fr.ConnID)
 			}
 
 		case wire.FTPing:
@@ -897,31 +1019,33 @@ func (s *Session) maintenanceLoop() {
 		case <-s.stopCh:
 			return
 		case now := <-ticker.C:
-			baseRTO := s.cc.RTO()
-			retxBatch = retxBatch[:0]
+			s.suiteMu.RLock()
+			canTransmit := s.tx1RTT != nil || s.c2s0RTT != nil
+			ready1RTT := s.tx1RTT != nil
+			s.suiteMu.RUnlock()
 
-			s.streamsMu.RLock()
-			for _, st := range s.streams {
-				if !st.closed.Load() {
-					retxBatch = st.collectExpiredRTO(now, baseRTO, retxBatch)
+			if canTransmit {
+				baseRTO := s.cc.RTO()
+				retxBatch = retxBatch[:0]
+
+				s.streamsMu.RLock()
+				for _, st := range s.streams {
+					if !st.closed.Load() {
+						retxBatch = st.collectExpiredRTO(now, baseRTO, retxBatch)
+					}
+				}
+				s.streamsMu.RUnlock()
+
+				for _, frame := range retxBatch {
+					s.transmitInnerBlock(frame, true, true)
 				}
 			}
-			s.streamsMu.RUnlock()
 
-			for _, frame := range retxBatch {
-				s.transmitInnerBlock(frame, true, true)
-			}
-
-			if now.Sub(lastPing) >= 12*time.Second {
+			if ready1RTT && now.Sub(lastPing) >= 12*time.Second {
 				lastPing = now
-				s.suiteMu.RLock()
-				ready := s.tx1RTT != nil
-				s.suiteMu.RUnlock()
-				if ready {
-					var ping [9]byte
-					p := wire.AppendPing(ping[:0], uint64(now.UnixMicro()), false)
-					s.transmitInnerBlock(p, false, false)
-				}
+				var ping [9]byte
+				p := wire.AppendPing(ping[:0], uint64(now.UnixMicro()), false)
+				s.transmitInnerBlock(p, false, false)
 			}
 		}
 	}

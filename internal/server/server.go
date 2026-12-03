@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"io"
 	"log/slog"
@@ -23,9 +25,10 @@ import (
 )
 
 const (
-	numSessionShards = 64
-	numPendingShards = 16
-	maxPendingPerShd = 256
+	numSessionShards   = 64
+	numPendingShards   = 16
+	maxPendingPerShd   = 256
+	spareCIDPoolTarget = 8
 )
 
 // PacketListenerFunc creates a bound `*net.UDPConn` (allowing Linux `SO_REUSEPORT` injection).
@@ -44,9 +47,16 @@ type serverSession struct {
 	sess      *transport.Session
 	replyConn atomic.Pointer[net.UDPConn]
 	replyAddr atomic.Pointer[net.UDPAddr]
+	tcpConn   net.Conn
 
-	flowsMu  sync.RWMutex
-	udpFlows map[uint64]*udpNatFlow
+	lastRxCIDBits atomic.Uint64
+	nextCIDSeq    atomic.Uint64
+	cidMu         sync.Mutex
+	activeCIDs    map[[wire.CIDLen]byte]struct{}
+
+	flowsMu   sync.RWMutex
+	udpFlows  map[uint64]*udpNatFlow
+	closeOnce sync.Once
 }
 
 type sessionShard struct {
@@ -85,7 +95,7 @@ type pendingShard struct {
 	items map[[wire.CIDLen]byte]*pendingInitial
 }
 
-// Server is the production high-concurrency Go QVeil UDP proxy server.
+// Server is the production high-concurrency Go QVeil dual-stack (UDP HTTP/3 + TCP TLS 1.3) proxy server.
 type Server struct {
 	cfg          *config.ServerConfig
 	logger       *slog.Logger
@@ -106,6 +116,9 @@ type Server struct {
 
 	listenFn  PacketListenerFunc
 	udpConns  []*net.UDPConn
+	tcpLn     net.Listener
+	tcpConnsM sync.Mutex
+	tcpConns  map[net.Conn]struct{}
 	adminSrv  *http.Server
 	adminAddr string
 
@@ -152,6 +165,7 @@ func New(cfg *config.ServerConfig, logger *slog.Logger, listenFn PacketListenerF
 		sessionIdleTTL: time.Duration(cfg.SessionIdleSec) * time.Second,
 		udpFlowIdleTTL: time.Duration(cfg.UDPFlowIdleSec) * time.Second,
 		listenFn:       listenFn,
+		tcpConns:       make(map[net.Conn]struct{}, 16),
 		stopCh:         make(chan struct{}),
 	}
 	srv.allowedUsers.Store(&userMap)
@@ -203,6 +217,14 @@ func (s *Server) BoundUDPAddr() *net.UDPAddr {
 	return s.udpConns[0].LocalAddr().(*net.UDPAddr)
 }
 
+// BoundTCPAddr returns the same-port TCP TLS 1.3 listener address (nil if `DisableTCP` is set).
+func (s *Server) BoundTCPAddr() *net.TCPAddr {
+	if s.tcpLn == nil {
+		return nil
+	}
+	return s.tcpLn.Addr().(*net.TCPAddr)
+}
+
 // BoundAllUDPPorts returns all unique local UDP ports bound by this server (primary + native hop_ports).
 func (s *Server) BoundAllUDPPorts() []uint16 {
 	seen := make(map[uint16]struct{}, len(s.udpConns))
@@ -222,7 +244,7 @@ func (s *Server) BoundAdminAddr() string {
 	return s.adminAddr
 }
 
-// Start binds UDP worker socket(s), optional metrics server, and launches packet & GC workers.
+// Start binds UDP worker socket(s), same-port TCP TLS 1.3 listener, optional metrics server, and GC workers.
 func (s *Server) Start(ctx context.Context) error {
 	workers := s.cfg.Workers
 	if workers <= 0 {
@@ -236,35 +258,76 @@ func (s *Server) Start(ctx context.Context) error {
 		s.listenFn = defaultListenUDP
 	}
 
-	for i := 0; i < workers; i++ {
-		conn, err := s.listenFn(ctx, s.cfg.Listen, s.cfg.SocketBufBytes)
-		if err != nil {
-			if i > 0 {
-				break
+	listenHost, listenPortStr, splitErr := net.SplitHostPort(s.cfg.Listen)
+	if splitErr != nil {
+		listenHost = "0.0.0.0"
+		listenPortStr = "38492"
+	}
+
+	if !s.cfg.DisableTCP && (listenPortStr == "0" || listenPortStr == "") {
+		// Ephemeral `:0` mode: coordinate TCP and UDP so both bind the exact same ephemeral port!
+		var bound bool
+		for attempt := 0; attempt < 12; attempt++ {
+			tln, tErr := net.Listen("tcp", net.JoinHostPort(listenHost, "0"))
+			if tErr != nil {
+				return tErr
 			}
-			return err
+			chosenPort := strconv.Itoa(tln.Addr().(*net.TCPAddr).Port)
+			targetAddr := net.JoinHostPort(listenHost, chosenPort)
+			uConn, uErr := s.listenFn(ctx, targetAddr, s.cfg.SocketBufBytes)
+			if uErr != nil {
+				_ = tln.Close()
+				continue
+			}
+			s.tcpLn = tln
+			s.udpConns = append(s.udpConns, uConn)
+			for i := 1; i < workers; i++ {
+				extra, err := s.listenFn(ctx, targetAddr, s.cfg.SocketBufBytes)
+				if err != nil {
+					break
+				}
+				s.udpConns = append(s.udpConns, extra)
+			}
+			bound = true
+			break
 		}
-		s.udpConns = append(s.udpConns, conn)
+		if !bound {
+			return errors.New("failed to bind coordinated ephemeral TCP+UDP port")
+		}
+	} else {
+		for i := 0; i < workers; i++ {
+			conn, err := s.listenFn(ctx, s.cfg.Listen, s.cfg.SocketBufBytes)
+			if err != nil {
+				if i > 0 {
+					break
+				}
+				return err
+			}
+			s.udpConns = append(s.udpConns, conn)
+		}
+		if !s.cfg.DisableTCP {
+			primaryPort := strconv.Itoa(s.udpConns[0].LocalAddr().(*net.UDPAddr).Port)
+			tln, err := net.Listen("tcp", net.JoinHostPort(listenHost, primaryPort))
+			if err != nil {
+				for _, c := range s.udpConns {
+					_ = c.Close()
+				}
+				return err
+			}
+			s.tcpLn = tln
+		}
 	}
 
 	if s.cfg.HopPorts != "" {
 		pool, err := config.ParsePortHopSpec(s.cfg.HopPorts)
 		if err != nil {
-			for _, c := range s.udpConns {
-				_ = c.Close()
-			}
+			s.cleanupListeners()
 			return err
 		}
 		extraPorts, err := pool.ExpandBounded(128)
 		if err != nil {
-			for _, c := range s.udpConns {
-				_ = c.Close()
-			}
+			s.cleanupListeners()
 			return err
-		}
-		listenHost, _, splitErr := net.SplitHostPort(s.cfg.Listen)
-		if splitErr != nil {
-			listenHost = "0.0.0.0"
 		}
 		primaryPort := uint16(s.udpConns[0].LocalAddr().(*net.UDPAddr).Port)
 		for _, hp := range extraPorts {
@@ -282,9 +345,7 @@ func (s *Server) Start(ctx context.Context) error {
 	if s.cfg.AdminListen != "" {
 		admSrv, admLn, err := StartAdminServer(s.cfg.AdminListen, s.Metrics, s.totalFECRecovered)
 		if err != nil {
-			for _, c := range s.udpConns {
-				_ = c.Close()
-			}
+			s.cleanupListeners()
 			return err
 		}
 		s.adminSrv = admSrv
@@ -300,6 +361,14 @@ func (s *Server) Start(ctx context.Context) error {
 		}()
 	}
 
+	if s.tcpLn != nil {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.acceptTCPLoop()
+		}()
+	}
+
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -307,13 +376,25 @@ func (s *Server) Start(ctx context.Context) error {
 	}()
 
 	s.logger.Info(
-		"QVeil Go PQ-H3 server started",
-		"listen", s.BoundUDPAddr().String(),
+		"QVeil Go PQ-H3/TLS13 dual-stack server started",
+		"udp_listen", s.BoundUDPAddr().String(),
+		"tcp_enabled", s.tcpLn != nil,
 		"workers", len(s.udpConns),
 		"masquerade", s.cfg.MasqueradeUpstream,
-		"fec", s.cfg.FECMode,
+		"strict_1rtt_pq", !s.cfg.Enable0RTT,
 	)
 	return nil
+}
+
+func (s *Server) cleanupListeners() {
+	if s.tcpLn != nil {
+		_ = s.tcpLn.Close()
+		s.tcpLn = nil
+	}
+	for _, c := range s.udpConns {
+		_ = c.Close()
+	}
+	s.udpConns = nil
 }
 
 func defaultListenUDP(_ context.Context, addr string, bufBytes int) (*net.UDPConn, error) {
@@ -333,12 +414,16 @@ func defaultListenUDP(_ context.Context, addr string, bufBytes int) (*net.UDPCon
 }
 
 func (s *Server) totalFECRecovered() uint64 {
+	seen := make(map[*serverSession]struct{}, 32)
 	var sum uint64
 	for i := range s.shards {
 		sh := &s.shards[i]
 		sh.mu.RLock()
 		for _, ss := range sh.byCID {
-			sum += ss.sess.FECRecovered()
+			if _, dup := seen[ss]; !dup {
+				seen[ss] = struct{}{}
+				sum += ss.sess.FECRecovered()
+			}
 		}
 		sh.mu.RUnlock()
 	}
@@ -395,6 +480,10 @@ func (s *Server) handleDatagram(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte
 
 		if ss != nil {
 			if ss.sess.FeedShortPacket(pkt) {
+				cidBits := binary.BigEndian.Uint64(cid[:])
+				if prev := ss.lastRxCIDBits.Swap(cidBits); prev != 0 && prev != cidBits {
+					s.Metrics.CIDRotationsTotal.Add(1)
+				}
 				curAddr := ss.replyAddr.Load()
 				curConn := ss.replyConn.Load()
 				if curConn != conn || curAddr == nil || curAddr.Port != addr.Port || !curAddr.IP.Equal(addr.IP) {
@@ -407,16 +496,31 @@ func (s *Server) handleDatagram(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte
 			return
 		}
 
-		psh := &s.pendingShards[cid[0]&(numPendingShards-1)]
-		psh.mu.Lock()
-		if pend, ok := psh.items[cid]; ok {
-			if len(pend.early0RTTPkts) < 64 {
-				pend.early0RTTPkts = append(pend.early0RTTPkts, append([]byte(nil), pkt...))
+		if s.cfg.Enable0RTT {
+			psh := &s.pendingShards[cid[0]&(numPendingShards-1)]
+			psh.mu.Lock()
+			if pend, ok := psh.items[cid]; ok {
+				if len(pend.early0RTTPkts) < 64 {
+					pend.early0RTTPkts = append(pend.early0RTTPkts, append([]byte(nil), pkt...))
+				}
+				psh.mu.Unlock()
+				return
 			}
 			psh.mu.Unlock()
+		}
+	}
+
+	// Absorb client's post-Initial QUIC Long-Header `Handshake` (`0xE0`) Finished mimic packet on established sessions
+	if wire.IsQUICHandshakePacket(pkt) && int(pkt[5]) == wire.CIDLen && len(pkt) >= 6+wire.CIDLen {
+		var cid [wire.CIDLen]byte
+		copy(cid[:], pkt[6:6+wire.CIDLen])
+		sh := &s.shards[cid[0]&(numSessionShards-1)]
+		sh.mu.RLock()
+		ss := sh.byCID[cid]
+		sh.mu.RUnlock()
+		if ss != nil {
 			return
 		}
-		psh.mu.Unlock()
 	}
 
 	unpacked, ok := wire.UnpackQUICInitialPacket(pkt, nil, "client in")
@@ -530,13 +634,20 @@ func (s *Server) establishSession(
 
 	addrCopy := *addr
 	ss := &serverSession{
-		serverCID: serverCID,
-		userName:  accept.UserName,
-		userStats: uStats,
-		udpFlows:  make(map[uint64]*udpNatFlow),
+		serverCID:  serverCID,
+		userName:   accept.UserName,
+		userStats:  uStats,
+		activeCIDs: map[[wire.CIDLen]byte]struct{}{serverCID: {}},
+		udpFlows:   make(map[uint64]*udpNatFlow),
 	}
+	ss.lastRxCIDBits.Store(binary.BigEndian.Uint64(serverCID[:]))
 	ss.replyConn.Store(conn)
 	ss.replyAddr.Store(&addrCopy)
+
+	var zeroSuite *qcrypto.TrafficCipherSuite
+	if s.cfg.Enable0RTT {
+		zeroSuite = accept.ZeroRTTC2S
+	}
 
 	sess := transport.NewSession(transport.SessionConfig{
 		IsClient:     false,
@@ -545,7 +656,7 @@ func (s *Server) establishSession(
 		TargetTxMbps: s.cfg.TxMbps,
 		FECMode:      s.cfg.FECMode,
 		FECK:         s.cfg.FECK,
-		C2S0RTT:      accept.ZeroRTTC2S,
+		C2S0RTT:      zeroSuite,
 		Tx1RTT:       accept.S2C1RTT,
 		Rx1RTT:       accept.C2S1RTT,
 		SendUDP: func(pkt []byte) {
@@ -553,6 +664,246 @@ func (s *Server) establishSession(
 			ra := ss.replyAddr.Load()
 			if rc != nil && ra != nil {
 				_, _ = rc.WriteToUDP(pkt, ra)
+			}
+		},
+		OnRetireConnID: func(oldCID [wire.CIDLen]byte) {
+			s.retireSessionCID(ss, oldCID)
+		},
+		OnTrafficBytes: func(tx, rx uint64) {
+			if tx > 0 {
+				s.Metrics.TotalTxBytes.Add(tx)
+				uStats.TxBytes.Add(tx)
+			}
+			if rx > 0 {
+				s.Metrics.TotalRxBytes.Add(rx)
+				uStats.RxBytes.Add(rx)
+			}
+		},
+		OnConnectTCP: func(st *transport.ReliableStream, host string, port uint16) {
+			s.handleConnectTCP(st, host, port)
+		},
+		OnUDPDatagram: func(flowID uint64, host string, port uint16, payload []byte) {
+			s.handleUDPDatagram(ss, flowID, host, port, payload)
+		},
+	})
+	ss.sess = sess
+
+	sh := &s.shards[serverCID[0]&(numSessionShards-1)]
+	sh.mu.Lock()
+	sh.byCID[serverCID] = ss
+	sh.mu.Unlock()
+
+	// 1. Send RFC 9001 QUIC Initial ServerHello flight
+	shBytes := wire.BuildTLS13ServerHello(accept.ServerRandom, echoSessionID, accept.ServerKeyShare[:])
+	const splitAt = 850
+	p0, err0 := wire.PackQUICInitialPacket(clientCID[:], serverCID[:], 0, 0, shBytes[:splitAt], serverCID[:], "server in", 1200)
+	p1, err1 := wire.PackQUICInitialPacket(clientCID[:], serverCID[:], 1, splitAt, shBytes[splitAt:], serverCID[:], "server in", 1200)
+	if err0 == nil {
+		_, _ = conn.WriteToUDP(p0, &addrCopy)
+	}
+	if err1 == nil {
+		_, _ = conn.WriteToUDP(p1, &addrCopy)
+	}
+
+	// 2. Send authentic QUIC Long-Header `Handshake` (`0xE0`) flight (~2.3-2.5 KB EncryptedExtensions/Cert/Finished mimic)
+	var hsJitter [2]byte
+	_, _ = rand.Read(hsJitter[:])
+	if hs0, hErr0 := wire.PackQUICHandshakeMimicPacket(clientCID[:], serverCID[:], 0, 1180+int(hsJitter[0]%48), accept.S2C1RTT); hErr0 == nil {
+		_, _ = conn.WriteToUDP(hs0, &addrCopy)
+	}
+	if hs1, hErr1 := wire.PackQUICHandshakeMimicPacket(clientCID[:], serverCID[:], 1, 1120+int(hsJitter[1]%96), accept.S2C1RTT); hErr1 == nil {
+		_, _ = conn.WriteToUDP(hs1, &addrCopy)
+	}
+
+	// 3. Promote to 1-RTT & issue 8 unlinkable spare Connection IDs for future Port+DCID hops
+	sess.PromoteTo1RTT(accept.S2C1RTT, accept.C2S1RTT, true)
+	s.issueSpareCIDs(ss, spareCIDPoolTarget)
+
+	if s.cfg.Enable0RTT {
+		for _, early := range early0RTT {
+			sess.FeedShortPacket(early)
+		}
+	}
+}
+
+func (s *Server) issueSpareCIDs(ss *serverSession, count int) {
+	for i := 0; i < count; i++ {
+		if ss.sess.Closed() {
+			return
+		}
+		var cid [wire.CIDLen]byte
+		registered := false
+		for attempt := 0; attempt < 8; attempt++ {
+			if _, err := rand.Read(cid[:]); err != nil {
+				return
+			}
+			sh := &s.shards[cid[0]&(numSessionShards-1)]
+			sh.mu.Lock()
+			if sh.byCID[cid] == nil {
+				sh.byCID[cid] = ss
+				registered = true
+			}
+			sh.mu.Unlock()
+			if registered {
+				break
+			}
+		}
+		if !registered {
+			continue
+		}
+		ss.cidMu.Lock()
+		ss.activeCIDs[cid] = struct{}{}
+		seq := ss.nextCIDSeq.Add(1)
+		ss.cidMu.Unlock()
+
+		ss.sess.SendNewConnID(seq, cid)
+	}
+}
+
+func (s *Server) retireSessionCID(ss *serverSession, oldCID [wire.CIDLen]byte) {
+	ss.cidMu.Lock()
+	if _, exists := ss.activeCIDs[oldCID]; !exists || len(ss.activeCIDs) <= 1 {
+		ss.cidMu.Unlock()
+		return
+	}
+	delete(ss.activeCIDs, oldCID)
+	ss.cidMu.Unlock()
+
+	sh := &s.shards[oldCID[0]&(numSessionShards-1)]
+	sh.mu.Lock()
+	if sh.byCID[oldCID] == ss {
+		delete(sh.byCID, oldCID)
+	}
+	sh.mu.Unlock()
+
+	if !ss.sess.Closed() {
+		s.issueSpareCIDs(ss, 1)
+	}
+}
+
+func (s *Server) acceptTCPLoop() {
+	for {
+		conn, err := s.tcpLn.Accept()
+		if err != nil {
+			select {
+			case <-s.stopCh:
+				return
+			default:
+				continue
+			}
+		}
+		s.tcpConnsM.Lock()
+		select {
+		case <-s.stopCh:
+			s.tcpConnsM.Unlock()
+			_ = conn.Close()
+			return
+		default:
+			s.tcpConns[conn] = struct{}{}
+		}
+		s.tcpConnsM.Unlock()
+
+		s.wg.Add(1)
+		go func(c net.Conn) {
+			defer s.wg.Done()
+			defer func() {
+				s.tcpConnsM.Lock()
+				delete(s.tcpConns, c)
+				s.tcpConnsM.Unlock()
+				_ = c.Close()
+			}()
+			s.handleTCPConn(c)
+		}(conn)
+	}
+}
+
+func (s *Server) handleTCPConn(rawConn net.Conn) {
+	if tc, ok := rawConn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	}
+	_ = rawConn.SetReadDeadline(time.Now().Add(8 * time.Second))
+
+	hsBody, captured, ok := wire.ReadInitialTLSClientHelloWithCapture(rawConn)
+	if !ok {
+		s.spliceTCPProbeToOrigin(rawConn, captured)
+		return
+	}
+	parsedCH, validCH := wire.ParseTLS13ClientHello(hsBody)
+	if !validCH || len(parsedCH.KeyShare0x11EC) == 0 {
+		s.spliceTCPProbeToOrigin(rawConn, captured)
+		return
+	}
+
+	usersMap := *s.allowedUsers.Load()
+	accept, authOK := qcrypto.ServerVerifyAndAccept(
+		s.privKey,
+		usersMap,
+		s.replayFilter,
+		parsedCH.ClientRandom,
+		parsedCH.SessionID,
+		parsedCH.KeyShare0x11EC,
+		time.Now().UnixMilli(),
+	)
+	if !authOK {
+		s.spliceTCPProbeToOrigin(rawConn, captured)
+		return
+	}
+	_ = rawConn.SetReadDeadline(time.Time{})
+
+	// Authenticated outer TCP TLS 1.3 fallback session!
+	uStats := s.Metrics.User(accept.UserName)
+	uStats.Handshakes.Add(1)
+	s.Metrics.HandshakesAccepted.Add(1)
+	s.Metrics.TCPFallbackSessions.Add(1)
+	s.Metrics.ActiveSessions.Add(1)
+
+	var serverCID, clientCID [wire.CIDLen]byte
+	_, _ = rand.Read(serverCID[:])
+	_, _ = rand.Read(clientCID[:])
+
+	var writeMu sync.Mutex
+	shBytes := wire.BuildTLS13ServerHello(accept.ServerRandom, parsedCH.SessionID, accept.ServerKeyShare[:])
+	shFlight := wire.BuildTCPServerHandshakeFlight(shBytes)
+
+	writeMu.Lock()
+	_ = rawConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_, wErr := rawConn.Write(shFlight)
+	_ = rawConn.SetWriteDeadline(time.Time{})
+	writeMu.Unlock()
+	if wErr != nil {
+		s.Metrics.ActiveSessions.Add(-1)
+		return
+	}
+
+	ss := &serverSession{
+		serverCID:  serverCID,
+		userName:   accept.UserName,
+		userStats:  uStats,
+		tcpConn:    rawConn,
+		activeCIDs: map[[wire.CIDLen]byte]struct{}{serverCID: {}},
+		udpFlows:   make(map[uint64]*udpNatFlow),
+	}
+
+	sess := transport.NewSession(transport.SessionConfig{
+		IsClient:     false,
+		PeerDCID:     clientCID,
+		ShapingSched: s.shapingSched,
+		TargetTxMbps: s.cfg.TxMbps,
+		FECMode:      "off", // Outer TCP already guarantees lossless delivery
+		FECK:         s.cfg.FECK,
+		Tx1RTT:       accept.S2C1RTT,
+		Rx1RTT:       accept.C2S1RTT,
+		SendUDP: func(pkt []byte) {
+			rec := wire.WrapTLSRecord(wire.TLSRecordApplicationData, 0x03, pkt)
+			writeMu.Lock()
+			_ = rawConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			_, err := rawConn.Write(rec)
+			_ = rawConn.SetWriteDeadline(time.Time{})
+			writeMu.Unlock()
+			if err != nil {
+				_ = rawConn.Close()
 			}
 		},
 		OnTrafficBytes: func(tx, rx uint64) {
@@ -579,21 +930,64 @@ func (s *Server) establishSession(
 	sh.byCID[serverCID] = ss
 	sh.mu.Unlock()
 
-	shBytes := wire.BuildTLS13ServerHello(accept.ServerRandom, echoSessionID, accept.ServerKeyShare[:])
-	const splitAt = 850
-	p0, err0 := wire.PackQUICInitialPacket(clientCID[:], serverCID[:], 0, 0, shBytes[:splitAt], serverCID[:], "server in", 1200)
-	p1, err1 := wire.PackQUICInitialPacket(clientCID[:], serverCID[:], 1, splitAt, shBytes[splitAt:], serverCID[:], "server in", 1200)
-	if err0 == nil {
-		_, _ = conn.WriteToUDP(p0, &addrCopy)
-	}
-	if err1 == nil {
-		_, _ = conn.WriteToUDP(p1, &addrCopy)
+	sess.PromoteTo1RTT(accept.S2C1RTT, accept.C2S1RTT, true)
+
+	scratch := make([]byte, 4096)
+	for {
+		_ = rawConn.SetReadDeadline(time.Now().Add(s.sessionIdleTTL))
+		ct, rec, err := wire.ReadTLSRecord(rawConn, scratch)
+		if err != nil {
+			break
+		}
+		if cap(rec) > cap(scratch) {
+			scratch = rec
+		}
+		if ct == wire.TLSRecordApplicationData && len(rec) >= 1+wire.CIDLen+20 && (rec[0]&0xC0) == 0x40 {
+			sess.FeedShortPacket(rec)
+		}
 	}
 
-	sess.PromoteTo1RTT(accept.S2C1RTT, accept.C2S1RTT, true)
-	for _, early := range early0RTT {
-		sess.FeedShortPacket(early)
+	s.unregisterAndTeardown(ss)
+}
+
+// spliceTCPProbeToOrigin transparently splices unauthorized TCP probes (HTTPS scanners, curl, Nmap, HTTP GET)
+// byte-for-byte to `masquerade_upstream` so active probes observe the exact real upstream certificate & HTTP stack.
+func (s *Server) spliceTCPProbeToOrigin(clientConn net.Conn, initialBytes []byte) {
+	s.Metrics.ProbesMasqueraded.Add(1)
+	s.Metrics.TCPProbesMasqueraded.Add(1)
+
+	upConn, err := net.DialTimeout("tcp", s.cfg.MasqueradeUpstream, 5*time.Second)
+	if err != nil {
+		return
 	}
+	defer func() { _ = upConn.Close() }()
+
+	_ = clientConn.SetDeadline(time.Now().Add(20 * time.Second))
+	_ = upConn.SetDeadline(time.Now().Add(20 * time.Second))
+
+	if len(initialBytes) > 0 {
+		if _, err := upConn.Write(initialBytes); err != nil {
+			return
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(upConn, clientConn)
+		if tc, ok := upConn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(clientConn, upConn)
+		if tc, ok := clientConn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	wg.Wait()
 }
 
 func (s *Server) handleConnectTCP(stream *transport.ReliableStream, host string, port uint16) {
@@ -748,21 +1142,20 @@ func (s *Server) gcLoop() {
 				psh.mu.Unlock()
 			}
 
+			expired := make(map[*serverSession]struct{})
 			for i := range s.shards {
 				sh := &s.shards[i]
-				var expired []*serverSession
-				sh.mu.Lock()
-				for cid, ss := range sh.byCID {
+				sh.mu.RLock()
+				for _, ss := range sh.byCID {
 					if ss.sess.Closed() || now.Sub(ss.sess.LastActive()) > s.sessionIdleTTL {
-						expired = append(expired, ss)
-						delete(sh.byCID, cid)
+						expired[ss] = struct{}{}
 					}
 				}
-				sh.mu.Unlock()
+				sh.mu.RUnlock()
+			}
 
-				for _, ss := range expired {
-					s.teardownServerSession(ss)
-				}
+			for ss := range expired {
+				s.unregisterAndTeardown(ss)
 			}
 
 			s.masquerade.SweepIdle(now)
@@ -770,49 +1163,80 @@ func (s *Server) gcLoop() {
 	}
 }
 
-func (s *Server) teardownServerSession(ss *serverSession) {
-	ss.sess.Close(false)
-	s.Metrics.ActiveSessions.Add(-1)
-
-	ss.flowsMu.Lock()
-	flows := make([]*udpNatFlow, 0, len(ss.udpFlows))
-	for _, f := range ss.udpFlows {
-		flows = append(flows, f)
+func (s *Server) unregisterAndTeardown(ss *serverSession) {
+	ss.cidMu.Lock()
+	cids := make([][wire.CIDLen]byte, 0, len(ss.activeCIDs)+1)
+	cids = append(cids, ss.serverCID)
+	for cid := range ss.activeCIDs {
+		cids = append(cids, cid)
 	}
-	clear(ss.udpFlows)
-	ss.flowsMu.Unlock()
+	clear(ss.activeCIDs)
+	ss.cidMu.Unlock()
 
-	for _, f := range flows {
-		if f.closed.CompareAndSwap(false, true) {
-			_ = f.conn.Close()
-			s.Metrics.ActiveUDPFlows.Add(-1)
+	for _, cid := range cids {
+		sh := &s.shards[cid[0]&(numSessionShards-1)]
+		sh.mu.Lock()
+		if sh.byCID[cid] == ss {
+			delete(sh.byCID, cid)
 		}
+		sh.mu.Unlock()
 	}
+
+	ss.closeOnce.Do(func() {
+		ss.sess.Close(false)
+		if ss.tcpConn != nil {
+			_ = ss.tcpConn.Close()
+		}
+		s.Metrics.ActiveSessions.Add(-1)
+
+		ss.flowsMu.Lock()
+		flows := make([]*udpNatFlow, 0, len(ss.udpFlows))
+		for _, f := range ss.udpFlows {
+			flows = append(flows, f)
+		}
+		clear(ss.udpFlows)
+		ss.flowsMu.Unlock()
+
+		for _, f := range flows {
+			if f.closed.CompareAndSwap(false, true) {
+				_ = f.conn.Close()
+				s.Metrics.ActiveUDPFlows.Add(-1)
+			}
+		}
+	})
 }
 
-// Close gracefully drains the admin server, UDP listeners, probe relays, and active sessions.
+// Close gracefully drains the admin server, TCP/UDP listeners, probe relays, and active sessions.
 func (s *Server) Close() error {
 	s.stopOnce.Do(func() {
 		close(s.stopCh)
 		ShutdownAdminServer(s.adminSrv)
+		if s.tcpLn != nil {
+			_ = s.tcpLn.Close()
+		}
+		s.tcpConnsM.Lock()
+		for tc := range s.tcpConns {
+			_ = tc.Close()
+		}
+		s.tcpConnsM.Unlock()
+
 		for _, c := range s.udpConns {
 			_ = c.Close()
 		}
 		s.masquerade.CloseAll()
 
+		allSessions := make(map[*serverSession]struct{})
 		for i := range s.shards {
 			sh := &s.shards[i]
 			sh.mu.Lock()
-			list := make([]*serverSession, 0, len(sh.byCID))
 			for _, ss := range sh.byCID {
-				list = append(list, ss)
+				allSessions[ss] = struct{}{}
 			}
 			clear(sh.byCID)
 			sh.mu.Unlock()
-
-			for _, ss := range list {
-				s.teardownServerSession(ss)
-			}
+		}
+		for ss := range allSessions {
+			s.unregisterAndTeardown(ss)
 		}
 		s.wg.Wait()
 	})
