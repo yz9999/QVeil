@@ -1,0 +1,17 @@
+# Compiled binaries & release archives
+/bin/
+/dist/
+*.exe
+*.out
+*.test
+
+# Local private credentials & runtime configs (never commit private keys!)
+server.jsonc
+client.jsonc
+*.key
+
+# OS & IDE artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

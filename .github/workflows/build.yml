@@ -1,0 +1,188 @@
+name: Build & Release QVeil (Go PQ-H3)
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "可选：填写版本号（如 v1.0.0）可直接创建 GitHub Release；留空则仅生成 Actions 构建产物"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  GO_VERSION: "1.24.x"
+
+jobs:
+  test:
+    name: Vet & Race Test (Go 1.24+)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Run go vet & race detector suite
+        run: |
+          ROOT_DIR="$(dirname "$(find . -maxdepth 2 -name go.mod | head -n 1)")"
+          cd "$ROOT_DIR"
+          go version
+          go vet ./...
+          go test -race -v ./...
+
+  cross-compile:
+    name: Build (${{ matrix.name }})
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            goos: linux
+            goarch: amd64
+            goamd64: v1
+            ext: ""
+            archive: tar.gz
+          - name: linux-amd64-v3
+            goos: linux
+            goarch: amd64
+            goamd64: v3
+            ext: ""
+            archive: tar.gz
+          - name: linux-arm64
+            goos: linux
+            goarch: arm64
+            goamd64: ""
+            ext: ""
+            archive: tar.gz
+          - name: darwin-arm64
+            goos: darwin
+            goarch: arm64
+            goamd64: ""
+            ext: ""
+            archive: tar.gz
+          - name: darwin-amd64
+            goos: darwin
+            goarch: amd64
+            goamd64: ""
+            ext: ""
+            archive: tar.gz
+          - name: windows-amd64
+            goos: windows
+            goarch: amd64
+            goamd64: v1
+            ext: ".exe"
+            archive: zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Compile static binaries & package archive
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOAMD64: ${{ matrix.goamd64 }}
+        run: |
+          ROOT_DIR="$(dirname "$(find . -maxdepth 2 -name go.mod | head -n 1)")"
+          cd "$ROOT_DIR"
+
+          STAGE="dist/qveil-${{ matrix.name }}"
+          mkdir -p "$STAGE"
+
+          go build -trimpath -ldflags="-s -w -buildid=" \
+            -o "$STAGE/qveil-server${{ matrix.ext }}" ./cmd/qveil-server
+          go build -trimpath -ldflags="-s -w -buildid=" \
+            -o "$STAGE/qveil-client${{ matrix.ext }}" ./cmd/qveil-client
+
+          cp deploy/server.example.jsonc "$STAGE/"
+          cp deploy/client.example.jsonc "$STAGE/"
+          cp deploy/qveil-server.service "$STAGE/"
+          cp README.md SPECIFICATION.md LICENSE "$STAGE/"
+
+          mkdir -p "$GITHUB_WORKSPACE/release-assets"
+          cd dist
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            zip -r9 "$GITHUB_WORKSPACE/release-assets/qveil-${{ matrix.name }}.zip" "qveil-${{ matrix.name }}"
+          else
+            tar -czf "$GITHUB_WORKSPACE/release-assets/qveil-${{ matrix.name }}.tar.gz" "qveil-${{ matrix.name }}"
+          fi
+
+      - name: Upload platform artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qveil-${{ matrix.name }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Checksums, Summary & GitHub Release
+    needs: cross-compile
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all compiled platform archives
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts-raw
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS & Job Summary
+        run: |
+          cd artifacts-raw
+          shopt -s nullglob
+          FILES=(qveil-*.tar.gz qveil-*.zip)
+          sha256sum "${FILES[@]}" > SHA256SUMS.txt
+
+          {
+            echo "## QVeil Go 后量子服务端与客户端构建完成"
+            echo ""
+            echo "| 产物文件 | 大小 | SHA-256 校验值 |"
+            echo "| :--- | :--- | :--- |"
+            for f in "${FILES[@]}"; do
+              sz="$(du -h "$f" | awk '{print $1}')"
+              sum="$(sha256sum "$f" | awk '{print $1}')"
+              echo "| \`$f\` | $sz | \`$sum\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload combined bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qveil-all-platforms-bundle
+          path: artifacts-raw/*
+          retention-days: 30
+
+      - name: Publish GitHub Release (on v* tag or manual release_tag)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          TAG_NAME="${INPUT_TAG:-${GITHUB_REF#refs/tags/}}"
+          cd artifacts-raw
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" qveil-* SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG_NAME" qveil-* SHA256SUMS.txt \
+              --title "QVeil $TAG_NAME (Post-Quantum HTTP/3 Proxy)" \
+              --generate-notes
+          fi

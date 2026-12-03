@@ -1,0 +1,15 @@
+services:
+  qveil-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: qveil-server
+    restart: unless-stopped
+    ports:
+      - "443:443/udp"
+    volumes:
+      - ./server.jsonc:/etc/qveil/server.jsonc:ro
+    sysctls:
+      - net.core.rmem_max=33554432
+      - net.core.wmem_max=33554432
+    command: ["-c", "/etc/qveil/server.jsonc"]

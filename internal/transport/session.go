@@ -1,0 +1,924 @@
+package transport
+
+import (
+	"errors"
+	"io"
+	"math"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"qveil/internal/bufpool"
+	qcrypto "qveil/internal/crypto"
+	"qveil/internal/wire"
+)
+
+const (
+	EnvPlain       byte = 0x00
+	EnvFECMember   byte = 0x01
+	MaxUDPSlice         = 1120
+	MaxUnackedSegs      = 256
+)
+
+var ErrStreamClosed = errors.New("transport: stream closed")
+
+type txSegment struct {
+	wireFrame   []byte
+	sentAt      time.Time
+	retransmits int
+	sackedAfter int
+}
+
+type rxSegment struct {
+	data  []byte
+	fin   bool
+	synOK bool
+}
+
+// ReliableStream implements `io.ReadWriteCloser` over a multiplexed QVeil session with SACK & Vision shaping.
+type ReliableStream struct {
+	session  *Session
+	streamID uint64
+	shaper   *wire.StreamShaper
+
+	txMu       sync.Mutex
+	txCond     *sync.Cond
+	txNextSeq  uint64
+	txUnacked  map[uint64]*txSegment
+	localFIN   bool
+
+	rxMu        sync.Mutex
+	rxNextSeq   uint64
+	rxOOO       map[uint64]rxSegment
+	rxCh        chan []byte
+	rxUnread    []byte
+	remoteFIN   bool
+
+	connectedOnce sync.Once
+	connectedCh   chan struct{}
+	closed        atomic.Bool
+	closeOnce     sync.Once
+	closeCh       chan struct{}
+}
+
+func newReliableStream(sess *Session, streamID uint64, sched *wire.ShapingSchedule) *ReliableStream {
+	st := &ReliableStream{
+		session:     sess,
+		streamID:    streamID,
+		shaper:      wire.NewStreamShaper(sched),
+		txUnacked:   make(map[uint64]*txSegment, 32),
+		rxOOO:       make(map[uint64]rxSegment, 32),
+		rxCh:        make(chan []byte, 512),
+		connectedCh: make(chan struct{}),
+		closeCh:     make(chan struct{}),
+	}
+	st.txCond = sync.NewCond(&st.txMu)
+	return st
+}
+
+// ID returns the 62-bit stream identifier.
+func (st *ReliableStream) ID() uint64 { return st.streamID }
+
+// Connected returns a channel closed once `SYN_OK` arrives from the server.
+func (st *ReliableStream) Connected() <-chan struct{} { return st.connectedCh }
+
+func (st *ReliableStream) enqueueConnect(host string, port uint16, initData []byte) {
+	st.txMu.Lock()
+	seq := st.txNextSeq
+	st.txNextSeq++
+	raw := make([]byte, 0, 256+len(initData))
+	raw = wire.AppendConnectTCP(raw, st.streamID, host, port, initData)
+	raw = wire.PadInnerFrames(raw, 220)
+	st.txUnacked[seq] = &txSegment{wireFrame: raw, sentAt: time.Now()}
+	st.txMu.Unlock()
+
+	st.session.transmitInnerBlock(raw, true, true)
+}
+
+// SendSynOK sends the server's reliable `SYN_OK` confirmation on `seq=0`.
+func (st *ReliableStream) SendSynOK() error {
+	return st.sendControlOrSlice(nil, 96, false, true)
+}
+
+// Write implements `io.Writer`, slicing and padding early TLS handshake records automatically.
+func (st *ReliableStream) Write(p []byte) (int, error) {
+	if st.closed.Load() {
+		return 0, ErrStreamClosed
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	segs := st.shaper.SplitWrite(p)
+	for _, seg := range segs {
+		if len(seg.Payload) == 0 && seg.TargetMinBytes > 0 {
+			decoy := make([]byte, seg.TargetMinBytes)
+			st.session.transmitInnerBlock(decoy, false, false)
+			continue
+		}
+		if err := st.sendControlOrSlice(seg.Payload, seg.TargetMinBytes, false, false); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
+}
+
+// CloseWrite sends a reliable `FIN` segment while keeping the receive half open (`TCP half-close`).
+func (st *ReliableStream) CloseWrite() error {
+	st.txMu.Lock()
+	if st.localFIN || st.closed.Load() {
+		st.txMu.Unlock()
+		return nil
+	}
+	st.localFIN = true
+	seq := st.txNextSeq
+	st.txNextSeq++
+	frame := wire.AppendStreamData(nil, st.streamID, seq, nil, true, false)
+	st.txUnacked[seq] = &txSegment{wireFrame: frame, sentAt: time.Now()}
+	st.txMu.Unlock()
+
+	st.session.transmitInnerBlock(frame, true, true)
+	return nil
+}
+
+func (st *ReliableStream) sendControlOrSlice(chunk []byte, targetPad int, fin, synOK bool) error {
+	st.txMu.Lock()
+	for len(st.txUnacked) >= MaxUnackedSegs && !st.closed.Load() {
+		st.txCond.Wait()
+	}
+	if st.closed.Load() {
+		st.txMu.Unlock()
+		return ErrStreamClosed
+	}
+	seq := st.txNextSeq
+	st.txNextSeq++
+	if fin {
+		st.localFIN = true
+	}
+	capHint := 24 + len(chunk)
+	if targetPad > capHint {
+		capHint = targetPad
+	}
+	frame := make([]byte, 0, capHint)
+	frame = wire.AppendStreamData(frame, st.streamID, seq, chunk, fin, synOK)
+	if targetPad > 0 {
+		frame = wire.PadInnerFrames(frame, targetPad)
+	}
+	st.txUnacked[seq] = &txSegment{wireFrame: frame, sentAt: time.Now()}
+	st.txMu.Unlock()
+
+	st.session.transmitInnerBlock(frame, true, true)
+	return nil
+}
+
+// Read implements `io.Reader` with ordered byte delivery and clean EOF handling.
+func (st *ReliableStream) Read(p []byte) (int, error) {
+	if len(st.rxUnread) > 0 {
+		n := copy(p, st.rxUnread)
+		st.rxUnread = st.rxUnread[n:]
+		return n, nil
+	}
+	select {
+	case chunk, ok := <-st.rxCh:
+		if !ok || chunk == nil {
+			return 0, io.EOF
+		}
+		n := copy(p, chunk)
+		if n < len(chunk) {
+			st.rxUnread = chunk[n:]
+		}
+		return n, nil
+	case <-st.closeCh:
+		// Drain buffered ordered data before returning EOF
+		select {
+		case chunk, ok := <-st.rxCh:
+			if ok && chunk != nil {
+				n := copy(p, chunk)
+				if n < len(chunk) {
+					st.rxUnread = chunk[n:]
+				}
+				return n, nil
+			}
+		default:
+		}
+		return 0, io.EOF
+	}
+}
+
+// Close resets and detaches the stream if not already closed cleanly.
+func (st *ReliableStream) Close() error {
+	st.txMu.Lock()
+	sendRst := !st.localFIN
+	st.txMu.Unlock()
+	st.closeInternal(0, sendRst)
+	return nil
+}
+
+func (st *ReliableStream) closeInternal(errCode uint64, sendRst bool) {
+	st.closeOnce.Do(func() {
+		st.closed.Store(true)
+		close(st.closeCh)
+		st.connectedOnce.Do(func() { close(st.connectedCh) })
+
+		st.txMu.Lock()
+		clear(st.txUnacked)
+		st.txCond.Broadcast()
+		st.txMu.Unlock()
+
+		if sendRst {
+			rst := wire.AppendStreamRst(nil, st.streamID, errCode)
+			st.session.transmitInnerBlock(rst, false, false)
+		}
+		st.session.removeStream(st.streamID)
+	})
+}
+
+func (st *ReliableStream) onRxConnectSeq0(initData []byte) {
+	st.rxMu.Lock()
+	if st.rxNextSeq == 0 {
+		st.rxNextSeq = 1
+		if len(initData) > 0 {
+			st.pushRxDataLocked(initData)
+		}
+		st.drainOOOLocked()
+	}
+	cum, mask := st.ackStateLocked()
+	st.rxMu.Unlock()
+	st.emitAck(cum, mask)
+}
+
+func (st *ReliableStream) onRxData(seq uint64, flags byte, data []byte) {
+	if st.closed.Load() {
+		return
+	}
+	synOK := (flags & wire.StreamFlagSynOK) != 0
+	fin := (flags & wire.StreamFlagFIN) != 0
+	if synOK {
+		st.connectedOnce.Do(func() { close(st.connectedCh) })
+	}
+
+	st.rxMu.Lock()
+	if seq >= st.rxNextSeq {
+		if _, dup := st.rxOOO[seq]; !dup {
+			st.rxOOO[seq] = rxSegment{data: data, fin: fin, synOK: synOK}
+		}
+		st.drainOOOLocked()
+	}
+	cum, mask := st.ackStateLocked()
+	st.rxMu.Unlock()
+	st.emitAck(cum, mask)
+}
+
+func (st *ReliableStream) drainOOOLocked() {
+	for {
+		seg, ok := st.rxOOO[st.rxNextSeq]
+		if !ok {
+			break
+		}
+		delete(st.rxOOO, st.rxNextSeq)
+		st.rxNextSeq++
+		if seg.synOK {
+			st.connectedOnce.Do(func() { close(st.connectedCh) })
+		}
+		if len(seg.data) > 0 {
+			st.pushRxDataLocked(seg.data)
+		}
+		if seg.fin && !st.remoteFIN {
+			st.remoteFIN = true
+			st.pushRxDataLocked(nil) // nil sentinel signals clean EOF
+		}
+	}
+}
+
+func (st *ReliableStream) pushRxDataLocked(chunk []byte) {
+	select {
+	case st.rxCh <- chunk:
+	case <-st.closeCh:
+	}
+}
+
+func (st *ReliableStream) ackStateLocked() (uint64, uint32) {
+	var mask uint32
+	for bit := uint64(0); bit < 32; bit++ {
+		if _, ok := st.rxOOO[st.rxNextSeq+1+bit]; ok {
+			mask |= 1 << bit
+		}
+	}
+	return st.rxNextSeq, mask
+}
+
+func (st *ReliableStream) emitAck(cumSeq uint64, sackMask uint32) {
+	var buf [24]byte
+	ack := wire.AppendStreamAck(buf[:0], st.streamID, cumSeq, sackMask)
+	st.session.transmitInnerBlock(ack, false, false)
+}
+
+func (st *ReliableStream) onRxAck(cumSeq uint64, sackMask uint32) {
+	now := time.Now()
+	var fastRetx [][]byte
+
+	st.txMu.Lock()
+	var highestAcked int64 = -1
+	for seq, seg := range st.txUnacked {
+		acked := seq < cumSeq
+		if !acked && seq > cumSeq && seq <= cumSeq+32 {
+			bit := seq - cumSeq - 1
+			acked = (sackMask & (1 << bit)) != 0
+		}
+		if acked {
+			elapsed := now.Sub(seg.sentAt)
+			if seg.retransmits == 0 {
+				st.session.cc.OnRTTSample(float64(elapsed) / float64(time.Millisecond))
+			}
+			st.session.cc.OnPacketOutcome(len(seg.wireFrame), false, elapsed)
+			delete(st.txUnacked, seq)
+			if int64(seq) > highestAcked {
+				highestAcked = int64(seq)
+			}
+		}
+	}
+	if highestAcked >= 0 {
+		for seq, seg := range st.txUnacked {
+			if int64(seq) < highestAcked {
+				seg.sackedAfter++
+				if seg.sackedAfter >= 2 && now.Sub(seg.sentAt) > 8*time.Millisecond {
+					seg.sentAt = now
+					seg.retransmits++
+					seg.sackedAfter = 0
+					st.session.cc.OnPacketOutcome(0, true, 0)
+					fastRetx = append(fastRetx, seg.wireFrame)
+				}
+			}
+		}
+	}
+	if len(st.txUnacked) < MaxUnackedSegs/2 {
+		st.txCond.Broadcast()
+	}
+	st.txMu.Unlock()
+
+	for _, raw := range fastRetx {
+		st.session.transmitInnerBlock(raw, false, true)
+	}
+}
+
+func (st *ReliableStream) collectExpiredRTO(now time.Time, baseRTO time.Duration, dst [][]byte) [][]byte {
+	st.txMu.Lock()
+	defer st.txMu.Unlock()
+	for _, seg := range st.txUnacked {
+		mult := math.Pow(1.4, float64(seg.retransmits))
+		if mult > 8.0 {
+			mult = 8.0
+		}
+		deadline := time.Duration(float64(baseRTO) * mult)
+		if now.Sub(seg.sentAt) >= deadline {
+			seg.sentAt = now
+			seg.retransmits++
+			st.session.cc.OnPacketOutcome(0, true, 0)
+			dst = append(dst, seg.wireFrame)
+		}
+	}
+	return dst
+}
+
+type udpFragKey struct {
+	flowID uint64
+	fragID uint16
+}
+
+type udpFragBucket struct {
+	createdAt time.Time
+	total     uint8
+	parts     [64][]byte
+	got       uint8
+}
+
+// SessionConfig configures a client or server QVeil multiplexed session.
+type SessionConfig struct {
+	IsClient       bool
+	PeerDCID       [wire.CIDLen]byte
+	SendUDP        func(pkt []byte)
+	OnTrafficBytes func(txBytes, rxBytes uint64)
+	C2S0RTT        *qcrypto.TrafficCipherSuite
+	Tx1RTT         *qcrypto.TrafficCipherSuite
+	Rx1RTT         *qcrypto.TrafficCipherSuite
+	OnConnectTCP   func(st *ReliableStream, host string, port uint16)
+	OnUDPDatagram  func(flowID uint64, host string, port uint16, payload []byte)
+	ShapingSched   *wire.ShapingSchedule
+	TargetTxMbps   float64
+	FECMode        string
+	FECK           int
+}
+
+// Session multiplexes reliable TCP streams and unreliable UDP datagrams over one QUIC Short-Header context.
+type Session struct {
+	cfg      SessionConfig
+	cc       *CongestionController
+	fecEnc   *FECEncoder
+	fecDec   *FECDecoder
+	fecTimer *time.Timer
+	fecMu    sync.Mutex
+
+	suiteMu sync.RWMutex
+	c2s0RTT *qcrypto.TrafficCipherSuite
+	tx1RTT  *qcrypto.TrafficCipherSuite
+	rx1RTT  *qcrypto.TrafficCipherSuite
+
+	hsReadyOnce sync.Once
+	hsReadyCh   chan struct{}
+
+	txPktNum       atomic.Uint32
+	nextStreamID   atomic.Uint64
+	fragSeq        atomic.Uint32
+	lastActiveNano atomic.Int64
+
+	streamsMu sync.RWMutex
+	streams   map[uint64]*ReliableStream
+
+	fragMu  sync.Mutex
+	udpFrag map[udpFragKey]*udpFragBucket
+
+	closed    atomic.Bool
+	closeOnce sync.Once
+	stopCh    chan struct{}
+}
+
+// NewSession constructs and starts background RTO/keepalive maintenance for a QVeil session.
+func NewSession(cfg SessionConfig) *Session {
+	if cfg.ShapingSched == nil {
+		cfg.ShapingSched = wire.ParseShapingSchedule("")
+	}
+	s := &Session{
+		cfg:       cfg,
+		cc:        NewCongestionController(cfg.TargetTxMbps),
+		fecEnc:    NewFECEncoder(cfg.FECK),
+		fecDec:    NewFECDecoder(),
+		c2s0RTT:   cfg.C2S0RTT,
+		tx1RTT:    cfg.Tx1RTT,
+		rx1RTT:    cfg.Rx1RTT,
+		hsReadyCh: make(chan struct{}),
+		streams:   make(map[uint64]*ReliableStream, 16),
+		udpFrag:   make(map[udpFragKey]*udpFragBucket),
+		stopCh:    make(chan struct{}),
+	}
+	s.txPktNum.Store(1)
+	if cfg.IsClient {
+		s.nextStreamID.Store(1)
+	} else {
+		s.nextStreamID.Store(2)
+	}
+	s.lastActiveNano.Store(time.Now().UnixNano())
+	if cfg.Tx1RTT != nil && cfg.Rx1RTT != nil {
+		s.hsReadyOnce.Do(func() { close(s.hsReadyCh) })
+	}
+	go s.maintenanceLoop()
+	return s
+}
+
+// HandshakeReady returns a channel closed once 1-RTT post-quantum keys are installed.
+func (s *Session) HandshakeReady() <-chan struct{} { return s.hsReadyCh }
+
+// Closed reports whether the session has been terminated.
+func (s *Session) Closed() bool { return s.closed.Load() }
+
+// LastActive returns the timestamp of the most recent valid inbound packet.
+func (s *Session) LastActive() time.Time { return time.Unix(0, s.lastActiveNano.Load()) }
+
+// FECRecovered returns the count of packets recovered via 0-RTT FEC on this session.
+func (s *Session) FECRecovered() uint64 { return s.fecDec.RecoveredPackets() }
+
+// ActiveStreamCount returns the current number of open multiplexed TCP streams.
+func (s *Session) ActiveStreamCount() int {
+	s.streamsMu.RLock()
+	defer s.streamsMu.RUnlock()
+	return len(s.streams)
+}
+
+// PromoteTo1RTT installs forward-secret `X25519MLKEM768` 1-RTT keys and emits HTTP/3 mimic frames.
+func (s *Session) PromoteTo1RTT(tx, rx *qcrypto.TrafficCipherSuite, sendH3Mimic bool) {
+	s.suiteMu.Lock()
+	s.tx1RTT = tx
+	s.rx1RTT = rx
+	s.suiteMu.Unlock()
+
+	s.hsReadyOnce.Do(func() { close(s.hsReadyCh) })
+	if sendH3Mimic {
+		for _, mimic := range wire.BuildH3PostHandshakeMimicFrames() {
+			s.transmitInnerBlock(mimic, false, false)
+		}
+	}
+}
+
+// OpenStream opens a new client-initiated reliable TCP proxy stream (sending `CONNECT_TCP` in 0-RTT/1-RTT).
+func (s *Session) OpenStream(host string, port uint16, initialData []byte) (*ReliableStream, error) {
+	if s.closed.Load() {
+		return nil, ErrStreamClosed
+	}
+	sid := s.nextStreamID.Add(2) - 2
+	st := newReliableStream(s, sid, s.cfg.ShapingSched)
+	s.streamsMu.Lock()
+	s.streams[sid] = st
+	s.streamsMu.Unlock()
+
+	st.enqueueConnect(host, port, initialData)
+	return st, nil
+}
+
+func (s *Session) removeStream(sid uint64) {
+	s.streamsMu.Lock()
+	delete(s.streams, sid)
+	s.streamsMu.Unlock()
+}
+
+// SendUDPDatagram sends an unreliable UDP datagram (RFC 9298) with automatic MTU slicing.
+func (s *Session) SendUDPDatagram(flowID uint64, host string, port uint16, payload []byte) {
+	if s.closed.Load() {
+		return
+	}
+	if len(payload) <= MaxUDPSlice {
+		buf := make([]byte, 0, 32+len(payload))
+		buf = wire.AppendUDPDatagram(buf, flowID, 0, 0, 1, host, port, payload)
+		s.transmitInnerBlock(buf, true, true)
+		return
+	}
+	fragID := uint16(s.fragSeq.Add(1))
+	total := (len(payload) + MaxUDPSlice - 1) / MaxUDPSlice
+	if total > 64 {
+		return
+	}
+	for idx := 0; idx < total; idx++ {
+		off := idx * MaxUDPSlice
+		end := off + MaxUDPSlice
+		if end > len(payload) {
+			end = len(payload)
+		}
+		buf := make([]byte, 0, 32+(end-off))
+		buf = wire.AppendUDPDatagram(buf, flowID, fragID, uint8(idx), uint8(total), host, port, payload[off:end])
+		s.transmitInnerBlock(buf, true, true)
+	}
+}
+
+func (s *Session) shouldUseFEC() bool {
+	switch s.cfg.FECMode {
+	case "always":
+		return true
+	case "off":
+		return false
+	default:
+		return s.cc.ObservedLossRate() >= 0.015
+	}
+}
+
+func (s *Session) transmitInnerBlock(innerFrames []byte, allow0RTT bool, useFEC bool) {
+	if s.closed.Load() {
+		return
+	}
+	s.suiteMu.RLock()
+	suite := s.tx1RTT
+	zeroSuite := s.c2s0RTT
+	s.suiteMu.RUnlock()
+
+	is0RTT := false
+	if suite == nil {
+		if allow0RTT && zeroSuite != nil {
+			suite = zeroSuite
+			is0RTT = true
+		} else {
+			return
+		}
+	}
+
+	if useFEC && !is0RTT && s.shouldUseFEC() {
+		gid, idx, gk, parity := s.fecEnc.Push(innerFrames)
+		env := make([]byte, 0, 7+len(innerFrames))
+		env = append(env, EnvFECMember)
+		env = EncodeFECMember(env, gid, idx, gk, innerFrames)
+		s.sealAndEmit(env, suite, false)
+
+		if parity != nil {
+			pFrame := make([]byte, 0, 12+len(parity.XORPayload))
+			pFrame = append(pFrame, EnvPlain)
+			pFrame = wire.AppendFECParity(pFrame, parity.GroupID, parity.GroupK, parity.XORPayload)
+			s.sealAndEmit(pFrame, suite, false)
+		} else {
+			s.armFECTailTimer()
+		}
+		return
+	}
+
+	env := make([]byte, 1+len(innerFrames))
+	env[0] = EnvPlain
+	copy(env[1:], innerFrames)
+	s.sealAndEmit(env, suite, is0RTT)
+}
+
+func (s *Session) armFECTailTimer() {
+	s.fecMu.Lock()
+	defer s.fecMu.Unlock()
+	if s.fecTimer == nil {
+		s.fecTimer = time.AfterFunc(12*time.Millisecond, s.flushFECTail)
+	} else {
+		s.fecTimer.Reset(12 * time.Millisecond)
+	}
+}
+
+func (s *Session) flushFECTail() {
+	if s.closed.Load() {
+		return
+	}
+	s.suiteMu.RLock()
+	suite := s.tx1RTT
+	s.suiteMu.RUnlock()
+	if suite == nil {
+		return
+	}
+	parity := s.fecEnc.FlushPartial()
+	if parity == nil {
+		return
+	}
+	pFrame := make([]byte, 0, 12+len(parity.XORPayload))
+	pFrame = append(pFrame, EnvPlain)
+	pFrame = wire.AppendFECParity(pFrame, parity.GroupID, parity.GroupK, parity.XORPayload)
+	s.sealAndEmit(pFrame, suite, false)
+}
+
+func (s *Session) sealAndEmit(envelope []byte, suite *qcrypto.TrafficCipherSuite, is0RTT bool) {
+	pn := s.txPktNum.Add(1) - 1
+	pktBufPtr := bufpool.GetPacket()
+	wirePkt, err := wire.PackShortHeader1RTT((*pktBufPtr)[:0], s.cfg.PeerDCID, pn, envelope, suite, is0RTT)
+	if err != nil {
+		bufpool.PutPacket(pktBufPtr)
+		return
+	}
+	pktLen := len(wirePkt)
+	if s.cfg.OnTrafficBytes != nil {
+		s.cfg.OnTrafficBytes(uint64(pktLen), 0)
+	}
+
+	delay := s.cc.ReserveSendDelay(pktLen)
+	if delay <= 0 {
+		s.cfg.SendUDP(wirePkt)
+		bufpool.PutPacket(pktBufPtr)
+		return
+	}
+	outCopy := append([]byte(nil), wirePkt...)
+	bufpool.PutPacket(pktBufPtr)
+	time.AfterFunc(delay, func() {
+		if !s.closed.Load() {
+			s.cfg.SendUDP(outCopy)
+		}
+	})
+}
+
+// FeedShortPacket authenticates and processes an inbound Short-Header 1-RTT or 0-RTT datagram.
+func (s *Session) FeedShortPacket(datagram []byte) bool {
+	s.suiteMu.RLock()
+	rx1 := s.rx1RTT
+	rx0 := s.c2s0RTT
+	s.suiteMu.RUnlock()
+
+	plainBufPtr := bufpool.GetPacket()
+	defer bufpool.PutPacket(plainBufPtr)
+
+	var body []byte
+	var ok bool
+	if rx1 != nil {
+		_, _, _, body, ok = wire.UnpackShortHeader1RTT(*plainBufPtr, datagram, rx1)
+	}
+	if !ok && !s.cfg.IsClient && rx0 != nil {
+		_, _, _, body, ok = wire.UnpackShortHeader1RTT(*plainBufPtr, datagram, rx0)
+	}
+	if !ok {
+		return false
+	}
+
+	s.lastActiveNano.Store(time.Now().UnixNano())
+	if s.cfg.OnTrafficBytes != nil {
+		s.cfg.OnTrafficBytes(0, uint64(len(datagram)))
+	}
+	if len(body) == 0 {
+		return true
+	}
+
+	switch body[0] {
+	case EnvPlain:
+		s.processInnerFrames(body[1:], false)
+	case EnvFECMember:
+		gid, idx, gk, inner, valid := DecodeFECMember(body[1:])
+		if valid {
+			s.processInnerFrames(inner, false)
+			if recovered := s.fecDec.OnMember(gid, idx, gk, inner); recovered != nil {
+				s.processInnerFrames(recovered, true)
+			}
+		}
+	}
+	return true
+}
+
+func (s *Session) processInnerFrames(raw []byte, fromFEC bool) {
+	var stackFrames [8]wire.DecodedFrame
+	frames, err := wire.DecodeFrames(raw, stackFrames[:0])
+	if err != nil {
+		return
+	}
+	for i := range frames {
+		fr := &frames[i]
+		switch fr.Type {
+		case wire.FTFECParity:
+			if !fromFEC {
+				if rec := s.fecDec.OnParity(fr.FECGroupID, fr.FECGroupK, fr.Data); rec != nil {
+					s.processInnerFrames(rec, true)
+				}
+			}
+
+		case wire.FTPing:
+			var pong [9]byte
+			p := wire.AppendPing(pong[:0], fr.Timestamp, true)
+			s.transmitInnerBlock(p, false, false)
+
+		case wire.FTPong:
+			nowUs := uint64(time.Now().UnixMicro())
+			if nowUs >= fr.Timestamp {
+				s.cc.OnRTTSample(float64(nowUs-fr.Timestamp) / 1000.0)
+			}
+
+		case wire.FTConnectTCP:
+			s.streamsMu.Lock()
+			st, exists := s.streams[fr.StreamID]
+			if !exists {
+				st = newReliableStream(s, fr.StreamID, s.cfg.ShapingSched)
+				s.streams[fr.StreamID] = st
+			}
+			s.streamsMu.Unlock()
+
+			if !exists {
+				st.onRxConnectSeq0(fr.Data)
+				if s.cfg.OnConnectTCP != nil {
+					go s.cfg.OnConnectTCP(st, fr.Host, fr.Port)
+				}
+			} else {
+				st.rxMu.Lock()
+				cum, mask := st.ackStateLocked()
+				st.rxMu.Unlock()
+				st.emitAck(cum, mask)
+			}
+
+		case wire.FTStreamData:
+			s.streamsMu.RLock()
+			st := s.streams[fr.StreamID]
+			s.streamsMu.RUnlock()
+			if st != nil {
+				st.onRxData(fr.Seq, fr.Flags, fr.Data)
+			}
+
+		case wire.FTStreamAck:
+			s.streamsMu.RLock()
+			st := s.streams[fr.StreamID]
+			s.streamsMu.RUnlock()
+			if st != nil {
+				st.onRxAck(fr.Seq, fr.SackMask)
+			}
+
+		case wire.FTStreamRst:
+			s.streamsMu.RLock()
+			st := s.streams[fr.StreamID]
+			s.streamsMu.RUnlock()
+			if st != nil {
+				st.closeInternal(fr.ErrCode, false)
+			}
+
+		case wire.FTUDPDatagram:
+			s.handleUDPFrame(fr)
+
+		case wire.FTConnClose:
+			s.Close(false)
+		}
+	}
+}
+
+func (s *Session) handleUDPFrame(fr *wire.DecodedFrame) {
+	if s.cfg.OnUDPDatagram == nil {
+		return
+	}
+	if fr.FragTotal <= 1 {
+		s.cfg.OnUDPDatagram(fr.FlowID, fr.Host, fr.Port, fr.Data)
+		return
+	}
+	if fr.FragTotal > 64 || fr.FragIdx >= fr.FragTotal {
+		return
+	}
+
+	key := udpFragKey{flowID: fr.FlowID, fragID: fr.FragID}
+	s.fragMu.Lock()
+	b, ok := s.udpFrag[key]
+	if !ok {
+		if len(s.udpFrag) >= 256 {
+			cutoff := time.Now().Add(-5 * time.Second)
+			for k, old := range s.udpFrag {
+				if old.createdAt.Before(cutoff) {
+					delete(s.udpFrag, k)
+				}
+			}
+		}
+		b = &udpFragBucket{createdAt: time.Now(), total: fr.FragTotal}
+		s.udpFrag[key] = b
+	}
+	if b.parts[fr.FragIdx] == nil {
+		b.parts[fr.FragIdx] = fr.Data
+		b.got++
+	}
+	var assembled []byte
+	if b.got == b.total {
+		delete(s.udpFrag, key)
+		totalLen := 0
+		for i := uint8(0); i < b.total; i++ {
+			totalLen += len(b.parts[i])
+		}
+		assembled = make([]byte, 0, totalLen)
+		for i := uint8(0); i < b.total; i++ {
+			assembled = append(assembled, b.parts[i]...)
+		}
+	}
+	s.fragMu.Unlock()
+
+	if assembled != nil {
+		s.cfg.OnUDPDatagram(fr.FlowID, fr.Host, fr.Port, assembled)
+	}
+}
+
+func (s *Session) maintenanceLoop() {
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
+	lastPing := time.Now()
+	var retxBatch [][]byte
+
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case now := <-ticker.C:
+			baseRTO := s.cc.RTO()
+			retxBatch = retxBatch[:0]
+
+			s.streamsMu.RLock()
+			for _, st := range s.streams {
+				if !st.closed.Load() {
+					retxBatch = st.collectExpiredRTO(now, baseRTO, retxBatch)
+				}
+			}
+			s.streamsMu.RUnlock()
+
+			for _, frame := range retxBatch {
+				s.transmitInnerBlock(frame, true, true)
+			}
+
+			if now.Sub(lastPing) >= 12*time.Second {
+				lastPing = now
+				s.suiteMu.RLock()
+				ready := s.tx1RTT != nil
+				s.suiteMu.RUnlock()
+				if ready {
+					var ping [9]byte
+					p := wire.AppendPing(ping[:0], uint64(now.UnixMicro()), false)
+					s.transmitInnerBlock(p, false, false)
+				}
+			}
+		}
+	}
+}
+
+// Close shuts down the session and releases all multiplexed streams.
+func (s *Session) Close(sendFrame bool) {
+	s.closeOnce.Do(func() {
+		if sendFrame {
+			s.suiteMu.RLock()
+			has1RTT := s.tx1RTT != nil
+			s.suiteMu.RUnlock()
+			if has1RTT {
+				cf := wire.AppendConnClose(nil, 0, "normal")
+				s.transmitInnerBlock(cf, false, false)
+			}
+		}
+		s.closed.Store(true)
+		close(s.stopCh)
+
+		s.fecMu.Lock()
+		if s.fecTimer != nil {
+			s.fecTimer.Stop()
+		}
+		s.fecMu.Unlock()
+
+		s.streamsMu.Lock()
+		list := make([]*ReliableStream, 0, len(s.streams))
+		for _, st := range s.streams {
+			list = append(list, st)
+		}
+		clear(s.streams)
+		s.streamsMu.Unlock()
+
+		for _, st := range list {
+			st.closeInternal(0, false)
+		}
+	})
+}
+
+var _ io.ReadWriteCloser = (*ReliableStream)(nil)

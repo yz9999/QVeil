@@ -1,0 +1,7 @@
+{
+  // Paste the one-line URI emitted by `qveil-server keygen`
+  "uri": "qveil://REPLACE_WITH_PUBLIC_KEY@YOUR_SERVER_IP:443?fec=auto&sid=0123456789abcdef&sni=www.cloudflare.com#QVeil-Go-Node",
+
+  // Unified local RFC 1928 SOCKS5 listener supporting both TCP CONNECT and UDP ASSOCIATE
+  "socks_listen": "127.0.0.1:1080"
+}
