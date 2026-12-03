@@ -405,7 +405,7 @@ func (c *Client) handleSocksConnect(conn *net.TCPConn, dstHost string, dstPort u
 	}
 
 	// Opportunistic 4ms peek to coalesce first TLS ClientHello / HTTP request into CONNECT_TCP!
-	var peekBuf [4096]byte
+	var peekBuf [900]byte
 	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Millisecond))
 	nPeek, peekErr := conn.Read(peekBuf[:])
 	_ = conn.SetReadDeadline(time.Time{})
@@ -491,8 +491,8 @@ func (c *Client) handleSocksUDPAssociate(ctrlConn *net.TCPConn) {
 }
 
 func (c *Client) pumpSocksUDPToTunnel(relay *socksUDPRelay) {
-	bufPtr := bufpool.GetPacket()
-	defer bufpool.PutPacket(bufPtr)
+	bufPtr := bufpool.GetLargeUDP()
+	defer bufpool.PutLargeUDP(bufPtr)
 	buf := *bufPtr
 
 	for {

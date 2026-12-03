@@ -354,14 +354,16 @@ func (s *Server) handleDatagram(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte
 					ss.replyAddr.Store(&addrCopy)
 					ss.replyConn.Store(conn)
 				}
-				return
 			}
+			return
 		}
 
 		psh := &s.pendingShards[cid[0]&(numPendingShards-1)]
 		psh.mu.Lock()
-		if pend, ok := psh.items[cid]; ok && len(pend.early0RTTPkts) < 16 {
-			pend.early0RTTPkts = append(pend.early0RTTPkts, append([]byte(nil), pkt...))
+		if pend, ok := psh.items[cid]; ok {
+			if len(pend.early0RTTPkts) < 64 {
+				pend.early0RTTPkts = append(pend.early0RTTPkts, append([]byte(nil), pkt...))
+			}
 			psh.mu.Unlock()
 			return
 		}
@@ -649,8 +651,8 @@ func (s *Server) handleUDPDatagram(ss *serverSession, flowID uint64, host string
 }
 
 func (s *Server) pumpUDPFlowBack(ss *serverSession, flowID uint64, flow *udpNatFlow) {
-	bufPtr := bufpool.GetPacket()
-	defer bufpool.PutPacket(bufPtr)
+	bufPtr := bufpool.GetLargeUDP()
+	defer bufpool.PutLargeUDP(bufPtr)
 	buf := *bufPtr
 
 	for {

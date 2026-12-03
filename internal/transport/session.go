@@ -14,10 +14,12 @@ import (
 )
 
 const (
-	EnvPlain       byte = 0x00
-	EnvFECMember   byte = 0x01
-	MaxUDPSlice         = 1120
-	MaxUnackedSegs      = 256
+	EnvPlain              byte = 0x00
+	EnvFECMember          byte = 0x01
+	MaxUDPSlice                = 1120
+	MaxUnackedSegs             = 256
+	maxConnectInitBytes        = 900
+	streamFinLingerTime        = 2 * time.Second
 )
 
 var ErrStreamClosed = errors.New("transport: stream closed")
@@ -82,7 +84,12 @@ func (st *ReliableStream) ID() uint64 { return st.streamID }
 // Connected returns a channel closed once `SYN_OK` arrives from the server.
 func (st *ReliableStream) Connected() <-chan struct{} { return st.connectedCh }
 
-func (st *ReliableStream) enqueueConnect(host string, port uint16, initData []byte) {
+func (st *ReliableStream) enqueueConnect(host string, port uint16, initData []byte) []byte {
+	var overflow []byte
+	if len(initData) > maxConnectInitBytes {
+		overflow = initData[maxConnectInitBytes:]
+		initData = initData[:maxConnectInitBytes]
+	}
 	st.txMu.Lock()
 	seq := st.txNextSeq
 	st.txNextSeq++
@@ -93,6 +100,7 @@ func (st *ReliableStream) enqueueConnect(host string, port uint16, initData []by
 	st.txMu.Unlock()
 
 	st.session.transmitInnerBlock(raw, true, true)
+	return overflow
 }
 
 // SendSynOK sends the server's reliable `SYN_OK` confirmation on `seq=0`.
@@ -204,10 +212,22 @@ func (st *ReliableStream) Read(p []byte) (int, error) {
 	}
 }
 
-// Close resets and detaches the stream if not already closed cleanly.
+// Close resets and detaches the stream, lingering briefly if localFIN was sent with unacked segments.
 func (st *ReliableStream) Close() error {
 	st.txMu.Lock()
 	sendRst := !st.localFIN
+	if !sendRst && len(st.txUnacked) > 0 && !st.closed.Load() {
+		deadline := time.Now().Add(streamFinLingerTime)
+		timer := time.AfterFunc(streamFinLingerTime, func() {
+			st.txMu.Lock()
+			st.txCond.Broadcast()
+			st.txMu.Unlock()
+		})
+		for len(st.txUnacked) > 0 && !st.closed.Load() && time.Now().Before(deadline) {
+			st.txCond.Wait()
+		}
+		timer.Stop()
+	}
 	st.txMu.Unlock()
 	st.closeInternal(0, sendRst)
 	return nil
@@ -518,7 +538,12 @@ func (s *Session) OpenStream(host string, port uint16, initialData []byte) (*Rel
 	s.streams[sid] = st
 	s.streamsMu.Unlock()
 
-	st.enqueueConnect(host, port, initialData)
+	if overflow := st.enqueueConnect(host, port, initialData); len(overflow) > 0 {
+		if _, err := st.Write(overflow); err != nil {
+			_ = st.Close()
+			return nil, err
+		}
+	}
 	return st, nil
 }
 
