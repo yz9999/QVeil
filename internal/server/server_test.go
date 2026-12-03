@@ -319,3 +319,158 @@ func TestActiveProbeMasqueradeAndLossyE2ESocks5TCPAndUDP(t *testing.T) {
 		t.Fatalf("ReloadUsers failed: %v", err)
 	}
 }
+
+func TestPortHoppingZeroDropUnderConcurrentLoad(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Find 6 free high UDP ports on 127.0.0.1 for native multi-port server binding
+	var freePorts []string
+	var basePort string
+	for i := 0; i < 6; i++ {
+		uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := uc.LocalAddr().(*net.UDPAddr).Port
+		_ = uc.Close()
+		ps := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(p)).String()
+		if i == 0 {
+			basePort = ps
+		} else {
+			_, portOnly, _ := net.SplitHostPort(ps)
+			freePorts = append(freePorts, portOnly)
+		}
+	}
+	hopSpec := ""
+	for i, p := range freePorts {
+		if i > 0 {
+			hopSpec += ","
+		}
+		hopSpec += p
+	}
+
+	// Slow-streaming TCP echo server (drips chunks over ~220ms so multiple 40ms port hops fire mid-stream!)
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+	go func() {
+		for {
+			c, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				body, _ := io.ReadAll(conn)
+				chunk := len(body) / 4
+				for off := 0; off < len(body); off += chunk {
+					end := min(len(body), off+chunk)
+					_, _ = conn.Write(body[off:end])
+					time.Sleep(45 * time.Millisecond)
+				}
+			}(c)
+		}
+	}()
+
+	sk, pk, sid, err := qcrypto.GenerateServerCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockPriv := false
+	srvCfg := &config.ServerConfig{
+		Listen:             basePort,
+		HopPorts:           hopSpec,
+		Workers:            1,
+		PrivateKey:         config.EncodeKey32(sk[:]),
+		Users:              []config.UserEntry{{Name: "hopper", ShortID: hex.EncodeToString(sid[:])}},
+		MasqueradeUpstream: "127.0.0.1:9",
+		FECMode:            "auto",
+		BlockPrivateIPs:    &blockPriv,
+	}
+	srv, err := server.New(srvCfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	if len(srv.BoundAllUDPPorts()) < 3 {
+		t.Fatalf("expected multiple bound native hop ports, got %v", srv.BoundAllUDPPorts())
+	}
+
+	// Configure Client to hop rapidly every 35-55ms during active streams!
+	cliCfg := &config.ClientConfig{
+		Server:      srv.BoundUDPAddr().String(),
+		HopPorts:    hopSpec,
+		HopMinMs:    35,
+		HopMaxMs:    55,
+		PublicKey:   config.EncodeKey32(pk[:]),
+		ShortID:     hex.EncodeToString(sid[:]),
+		SNI:         "www.cloudflare.com",
+		SocksListen: "127.0.0.1:0",
+	}
+	cli, err := client.New(cliCfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	socksAddr := cli.BoundSocksAddr().String()
+	tcpPort := uint16(tcpLn.Addr().(*net.TCPAddr).Port)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			payload := make([]byte, 32*1024)
+			_, _ = rand.Read(payload)
+
+			sc, err := net.DialTimeout("tcp", socksAddr, 3*time.Second)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer sc.Close()
+			_, _ = sc.Write([]byte{0x05, 0x01, 0x00})
+			var r2 [2]byte
+			_, _ = io.ReadFull(sc, r2[:])
+			_, _ = sc.Write(wire.AppendAddress([]byte{0x05, 0x01, 0x00}, "127.0.0.1", tcpPort))
+			var r10 [10]byte
+			_, _ = io.ReadFull(sc, r10[:])
+
+			_, _ = sc.Write(payload)
+			_ = sc.(*net.TCPConn).CloseWrite()
+
+			got, err := io.ReadAll(sc)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if !bytes.Equal(got, payload) {
+				errCh <- io.ErrUnexpectedEOF
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatalf("stream failed during dynamic port hopping: %v", e)
+	}
+
+	if cli.HopCount() < 2 {
+		t.Fatalf("expected >= 2 dynamic UDP port hops during transfer, got %d", cli.HopCount())
+	}
+	if srv.Metrics.PortMigrationsTotal.Load() < 2 {
+		t.Fatalf("expected server to observe >= 2 port migrations, got %d", srv.Metrics.PortMigrationsTotal.Load())
+	}
+}

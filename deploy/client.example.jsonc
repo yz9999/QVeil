@@ -1,7 +1,5 @@
 {
-  // Paste the one-line URI emitted by `qveil-server keygen`
-  "uri": "qveil://REPLACE_WITH_PUBLIC_KEY@YOUR_SERVER_IP:443?fec=auto&sid=0123456789abcdef&sni=www.cloudflare.com#QVeil-Go-Node",
-
-  // Unified local RFC 1928 SOCKS5 listener supporting both TCP CONNECT and UDP ASSOCIATE
+  // `hop=` specifies server UDP port-hopping range/list; `hop_int=` sets randomized hop interval in seconds!
+  "uri": "qveil://REPLACE_WITH_PUBLIC_KEY@YOUR_SERVER_IP:38492?fec=auto&hop=32000-36000&hop_int=15-40&sid=0123456789abcdef&sni=www.cloudflare.com#QVeil-Go-Node",
   "socks_listen": "127.0.0.1:1080"
 }

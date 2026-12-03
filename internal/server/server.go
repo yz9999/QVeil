@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -202,6 +203,20 @@ func (s *Server) BoundUDPAddr() *net.UDPAddr {
 	return s.udpConns[0].LocalAddr().(*net.UDPAddr)
 }
 
+// BoundAllUDPPorts returns all unique local UDP ports bound by this server (primary + native hop_ports).
+func (s *Server) BoundAllUDPPorts() []uint16 {
+	seen := make(map[uint16]struct{}, len(s.udpConns))
+	var out []uint16
+	for _, c := range s.udpConns {
+		p := uint16(c.LocalAddr().(*net.UDPAddr).Port)
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // BoundAdminAddr returns the bound localhost admin HTTP address if enabled.
 func (s *Server) BoundAdminAddr() string {
 	return s.adminAddr
@@ -230,6 +245,38 @@ func (s *Server) Start(ctx context.Context) error {
 			return err
 		}
 		s.udpConns = append(s.udpConns, conn)
+	}
+
+	if s.cfg.HopPorts != "" {
+		pool, err := config.ParsePortHopSpec(s.cfg.HopPorts)
+		if err != nil {
+			for _, c := range s.udpConns {
+				_ = c.Close()
+			}
+			return err
+		}
+		extraPorts, err := pool.ExpandBounded(128)
+		if err != nil {
+			for _, c := range s.udpConns {
+				_ = c.Close()
+			}
+			return err
+		}
+		listenHost, _, splitErr := net.SplitHostPort(s.cfg.Listen)
+		if splitErr != nil {
+			listenHost = "0.0.0.0"
+		}
+		primaryPort := uint16(s.udpConns[0].LocalAddr().(*net.UDPAddr).Port)
+		for _, hp := range extraPorts {
+			if hp == primaryPort {
+				continue
+			}
+			hConn, hErr := defaultListenUDP(ctx, net.JoinHostPort(listenHost, strconv.Itoa(int(hp))), s.cfg.SocketBufBytes)
+			if hErr != nil {
+				continue
+			}
+			s.udpConns = append(s.udpConns, hConn)
+		}
 	}
 
 	if s.cfg.AdminListen != "" {
@@ -349,10 +396,12 @@ func (s *Server) handleDatagram(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte
 		if ss != nil {
 			if ss.sess.FeedShortPacket(pkt) {
 				curAddr := ss.replyAddr.Load()
-				if curAddr == nil || curAddr.Port != addr.Port || !curAddr.IP.Equal(addr.IP) {
+				curConn := ss.replyConn.Load()
+				if curConn != conn || curAddr == nil || curAddr.Port != addr.Port || !curAddr.IP.Equal(addr.IP) {
 					addrCopy := *addr
 					ss.replyAddr.Store(&addrCopy)
 					ss.replyConn.Store(conn)
+					s.Metrics.PortMigrationsTotal.Add(1)
 				}
 			}
 			return

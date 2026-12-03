@@ -33,7 +33,9 @@ func main() {
 func cmdKeygen(args []string) int {
 	fs := flag.NewFlagSet("keygen", flag.ExitOnError)
 	host := fs.String("host", "YOUR_SERVER_IP", "Public IPv4/IPv6 or hostname for qveil:// URI")
-	port := fs.Int("port", 443, "Public UDP port")
+	port := fs.Int("port", 38492, "Primary public UDP port")
+	hop := fs.String("hop", "", "Optional UDP port-hopping range (e.g. 25000-45000)")
+	hopInt := fs.String("hop-int", "15-40", "Port-hopping interval range in seconds")
 	sni := fs.String("sni", "www.cloudflare.com", "HTTP/3 SNI and masquerade origin hostname")
 	tag := fs.String("tag", "QVeil-Go-Node", "Display name in qveil:// URI")
 	_ = fs.Parse(args)
@@ -46,7 +48,7 @@ func cmdKeygen(args []string) int {
 	skB64 := config.EncodeKey32(sk[:])
 	pkB64 := config.EncodeKey32(pk[:])
 	sidHex := hex.EncodeToString(sid[:])
-	uri := config.BuildShareURI(pk, sid, *host, *port, *sni, *tag)
+	uri := config.BuildShareURIWithHop(pk, sid, *host, *port, *sni, *hop, *hopInt, *tag)
 
 	sampleCfg := map[string]any{
 		"listen":              fmt.Sprintf("0.0.0.0:%d", *port),
@@ -96,7 +98,8 @@ func cmdValidate(args []string) int {
 func cmdRun(args []string) int {
 	fs := flag.NewFlagSet("qveil-server", flag.ExitOnError)
 	cfgPath := fs.String("c", "", "Path to server.jsonc config file")
-	listen := fs.String("listen", "0.0.0.0:443", "UDP listen address")
+	listen := fs.String("listen", "0.0.0.0:38492", "Primary UDP listen address")
+	hopPorts := fs.String("hop-ports", "", "Optional native multi-port UDP bind range/list (e.g. 30000-30031)")
 	workers := fs.Int("workers", 0, "SO_REUSEPORT UDP worker count (0 = auto NumCPU up to 8)")
 	privKey := fs.String("private-key", "", "32-byte Base64URL server private key")
 	shortIDs := fs.String("short-ids", "", "Comma-separated 16-hex-char short_ids")
@@ -131,6 +134,7 @@ func cmdRun(args []string) int {
 		blockPriv := !*allowPriv
 		cfg = &config.ServerConfig{
 			Listen:             *listen,
+			HopPorts:           *hopPorts,
 			Workers:            *workers,
 			PrivateKey:         *privKey,
 			MasqueradeUpstream: *masquerade,

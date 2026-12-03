@@ -1,48 +1,28 @@
 {
-  // UDP listen address; Linux automatically enables SO_REUSEPORT across multi-core workers.
-  "listen": "0.0.0.0:443",
+  // Primary UDP listen address (recommended: safe random high port in 20000..59999).
+  "listen": "0.0.0.0:38492",
 
-  // Number of SO_REUSEPORT UDP receive workers (0 = auto min(NumCPU, 8)).
+  // Optional native multi-port UDP bind range/list (e.g. "32000-32031") when kernel nftables/iptables REDIRECT is unavailable.
+  // On Linux VPS, `install.sh` configures zero-overhead nftables/iptables PREROUTING REDIRECT across 4000+ ports automatically.
+  // "hop_ports": "32000-32031",
+
   "workers": 0,
-
-  // Generate via: ./bin/qveil-server keygen
   "private_key": "REPLACE_WITH_32_BYTE_BASE64URL_PRIVATE_KEY",
-
-  // Multi-user short_id table; supports zero-downtime live hot-reload via `kill -HUP <pid>`.
   "users": [
     {
       "name": "primary-device",
       "short_id": "0123456789abcdef"
-    },
-    {
-      "name": "roaming-laptop",
-      "short_id": "fedcba9876543210"
     }
   ],
-
-  // Real HTTP/3 (QUIC v1 + TLS 1.3) upstream site in the same geographic region.
-  // Unauthorized packets and active censor probes are transparently spliced here at the UDP layer!
   "masquerade_upstream": "www.cloudflare.com:443",
-
-  // AnyTLS + XTLS-Vision inspired TLS-in-TLS record shaper (`stop=8` early writes, then 0-overhead direct flow).
   "shaping_scheme": "stop=8 0=120-260 1=180-420,c,420-880 2=360-520,c,520-980,c,520-1080 3=96-220,c,480-960 4=450-980 5=450-980 6=480-1050 7=480-1050",
-
-  // 0 = zero-config BBR-Lite auto bandwidth estimation; >0 = loss-tolerant Brutal target rate in Mbps.
   "tx_mbps": 0,
-
-  // Adaptive 0-RTT XOR-Parity FEC ("auto" activates only when observed UDP loss >= 1.5%, with 12ms tail flush).
   "fec_mode": "auto",
   "fec_k": 4,
-
-  // SSRF & DNS-rebinding defense: blocks outbound connections to RFC1918, loopback, CGNAT, and 169.254.169.254.
   "block_private_ips": true,
-
-  // Connection & NAT table timeouts
   "dial_timeout_ms": 8000,
   "session_idle_sec": 180,
   "udp_flow_idle_sec": 90,
   "socket_buf_bytes": 16777216,
-
-  // Optional localhost-only Prometheus `/metrics` & JSON `/healthz` endpoint ("" to disable).
   "admin_listen": "127.0.0.1:9100"
 }

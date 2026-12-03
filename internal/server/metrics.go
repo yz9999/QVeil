@@ -24,6 +24,7 @@ type UserStats struct {
 type ServerMetrics struct {
 	StartedAt           time.Time
 	HandshakesAccepted  atomic.Uint64
+	PortMigrationsTotal atomic.Uint64
 	ProbesMasqueraded   atomic.Uint64
 	ProbesForwardedPkts atomic.Uint64
 	ACLBlockedTotal     atomic.Uint64
@@ -67,6 +68,7 @@ func StartAdminServer(listenAddr string, m *ServerMetrics, fecRecoveredFn func()
 			"active_tcp_streams": m.ActiveTCPStreams.Load(),
 			"active_udp_flows":   m.ActiveUDPFlows.Load(),
 			"handshakes_total":   m.HandshakesAccepted.Load(),
+			"port_hops_total":    m.PortMigrationsTotal.Load(),
 			"masqueraded_probes": m.ProbesMasqueraded.Load(),
 		})
 	})
@@ -75,6 +77,7 @@ func StartAdminServer(listenAddr string, m *ServerMetrics, fecRecoveredFn func()
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "qveil_uptime_seconds %d\n", int64(time.Since(m.StartedAt).Seconds()))
 		fmt.Fprintf(&sb, "qveil_handshakes_accepted_total %d\n", m.HandshakesAccepted.Load())
+		fmt.Fprintf(&sb, "qveil_port_migrations_total %d\n", m.PortMigrationsTotal.Load())
 		fmt.Fprintf(&sb, "qveil_probes_masqueraded_total %d\n", m.ProbesMasqueraded.Load())
 		fmt.Fprintf(&sb, "qveil_probes_forwarded_packets_total %d\n", m.ProbesForwardedPkts.Load())
 		fmt.Fprintf(&sb, "qveil_acl_blocked_total %d\n", m.ACLBlockedTotal.Load())

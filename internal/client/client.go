@@ -1,5 +1,5 @@
 // Package client implements the companion pure-Go QVeil tunnel client exposing a unified
-// RFC 1928 SOCKS5 proxy (`CONNECT` + `UDP ASSOCIATE`) over a multiplexed PQ-H3 session.
+// RFC 1928 SOCKS5 proxy (`CONNECT` + `UDP ASSOCIATE`) with zero-drop dynamic UDP Port Hopping.
 package client
 
 import (
@@ -8,8 +8,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	mathrand "math/rand/v2"
 	"net"
 	"net/netip"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +23,8 @@ import (
 	"qveil/internal/wire"
 )
 
+const hopOldSocketDrainDuration = 3 * time.Second
+
 type socksUDPRelay struct {
 	flowID       uint64
 	conn         *net.UDPConn
@@ -28,10 +32,15 @@ type socksUDPRelay struct {
 	closed       atomic.Bool
 }
 
-// Client manages a persistent multiplexed PQ-H3 session to a QVeil Go Server and a local SOCKS5 listener.
+// Client manages a persistent multiplexed PQ-H3 session (with dynamic Port Hopping) and local SOCKS5 listener.
 type Client struct {
 	cfg          *config.ClientConfig
 	logger       *slog.Logger
+	serverHost   string
+	basePort     uint16
+	hopPool      *config.PortHopPool
+	hopMinMs     int
+	hopMaxMs     int
 	serverPubKey [32]byte
 	shortID      [8]byte
 	shapingSched *wire.ShapingSchedule
@@ -39,7 +48,11 @@ type Client struct {
 	socksLn *net.TCPListener
 
 	sessMu          sync.Mutex
-	udpConn         *net.UDPConn
+	activeUDP       atomic.Pointer[net.UDPConn]
+	currentDstPort  atomic.Uint32
+	hopCount        atomic.Uint64
+	allConnsMu      sync.Mutex
+	openUDPConns    map[*net.UDPConn]struct{}
 	sess            *transport.Session
 	hsState         *qcrypto.ClientHandshakeState
 	initialDCID     [wire.CIDLen]byte
@@ -55,7 +68,7 @@ type Client struct {
 	stopCh   chan struct{}
 }
 
-// New constructs a validated QVeil Go Client.
+// New constructs a validated QVeil Go Client with optional dynamic Port Hopping.
 func New(cfg *config.ClientConfig, logger *slog.Logger) (*Client, error) {
 	if logger == nil {
 		logger = slog.Default()
@@ -68,6 +81,35 @@ func New(cfg *config.ClientConfig, logger *slog.Logger) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	host, portStr, err := net.SplitHostPort(cfg.Server)
+	if err != nil {
+		return nil, err
+	}
+	basePortInt, err := strconv.Atoi(portStr)
+	if err != nil || basePortInt <= 0 || basePortInt > 65535 {
+		return nil, errors.New("invalid server port")
+	}
+
+	var hopPool *config.PortHopPool
+	if cfg.HopPorts != "" {
+		hopPool, err = config.ParsePortHopSpec(cfg.HopPorts)
+		if err != nil {
+			return nil, err
+		}
+		if hopPool != nil {
+			hopPool.AddSinglePort(uint16(basePortInt))
+		}
+	}
+
+	hopMin := cfg.HopMinMs
+	hopMax := cfg.HopMaxMs
+	if hopMin <= 0 {
+		hopMin = 15000
+	}
+	if hopMax < hopMin {
+		hopMax = max(hopMin, 40000)
+	}
+
 	if cfg.ShapingScheme == "" {
 		cfg.ShapingScheme = config.DefaultShapingScheme
 	}
@@ -84,8 +126,14 @@ func New(cfg *config.ClientConfig, logger *slog.Logger) (*Client, error) {
 	c := &Client{
 		cfg:          cfg,
 		logger:       logger,
+		serverHost:   host,
+		basePort:     uint16(basePortInt),
+		hopPool:      hopPool,
+		hopMinMs:     hopMin,
+		hopMaxMs:     hopMax,
 		shortID:      sid,
 		shapingSched: wire.ParseShapingSchedule(cfg.ShapingScheme),
+		openUDPConns: make(map[*net.UDPConn]struct{}, 4),
 		udpRelays:    make(map[uint64]*socksUDPRelay),
 		stopCh:       make(chan struct{}),
 	}
@@ -100,6 +148,11 @@ func (c *Client) BoundSocksAddr() *net.TCPAddr {
 		return nil
 	}
 	return c.socksLn.Addr().(*net.TCPAddr)
+}
+
+// HopCount returns the total number of completed dynamic UDP port hops.
+func (c *Client) HopCount() uint64 {
+	return c.hopCount.Load()
 }
 
 // Start establishes the warm PQ-H3 session and starts accepting SOCKS5 TCP & UDP Associate requests.
@@ -127,20 +180,14 @@ func (c *Client) Start() error {
 		"QVeil Go SOCKS5 client started",
 		"socks5", ln.Addr().String(),
 		"server", c.cfg.Server,
+		"hop_ports", c.cfg.HopPorts,
 		"sni", c.cfg.SNI,
 	)
 	return nil
 }
 
-func (c *Client) ensureSession() (*transport.Session, error) {
-	c.sessMu.Lock()
-	defer c.sessMu.Unlock()
-
-	if c.sess != nil && !c.sess.Closed() {
-		return c.sess, nil
-	}
-
-	srvAddr, err := net.ResolveUDPAddr("udp", c.cfg.Server)
+func (c *Client) dialServerPort(port uint16) (*net.UDPConn, error) {
+	srvAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.serverHost, strconv.Itoa(int(port))))
 	if err != nil {
 		return nil, err
 	}
@@ -151,21 +198,62 @@ func (c *Client) ensureSession() (*transport.Session, error) {
 	_ = uConn.SetReadBuffer(8 * 1024 * 1024)
 	_ = uConn.SetWriteBuffer(8 * 1024 * 1024)
 
-	if _, err := rand.Read(c.initialDCID[:]); err != nil {
+	c.allConnsMu.Lock()
+	select {
+	case <-c.stopCh:
+		c.allConnsMu.Unlock()
 		_ = uConn.Close()
+		return nil, errors.New("client closing")
+	default:
+		c.openUDPConns[uConn] = struct{}{}
+	}
+	c.allConnsMu.Unlock()
+	return uConn, nil
+}
+
+func (c *Client) closeTrackedUDP(uConn *net.UDPConn) {
+	if uConn == nil {
+		return
+	}
+	c.allConnsMu.Lock()
+	delete(c.openUDPConns, uConn)
+	c.allConnsMu.Unlock()
+	_ = uConn.Close()
+}
+
+func (c *Client) ensureSession() (*transport.Session, error) {
+	c.sessMu.Lock()
+	defer c.sessMu.Unlock()
+
+	if c.sess != nil && !c.sess.Closed() {
+		return c.sess, nil
+	}
+
+	initPort := c.basePort
+	if c.hopPool != nil {
+		initPort = c.hopPool.PickRandom(0)
+	}
+	uConn, err := c.dialServerPort(initPort)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := rand.Read(c.initialDCID[:]); err != nil {
+		c.closeTrackedUDP(uConn)
 		return nil, err
 	}
 	if _, err := rand.Read(c.clientSCID[:]); err != nil {
-		_ = uConn.Close()
+		c.closeTrackedUDP(uConn)
 		return nil, err
 	}
 	hs, err := qcrypto.InitiateClientHandshake(c.serverPubKey, c.shortID, time.Now().UnixMilli())
 	if err != nil {
-		_ = uConn.Close()
+		c.closeTrackedUDP(uConn)
 		return nil, err
 	}
 
-	c.udpConn = uConn
+	c.activeUDP.Store(uConn)
+	c.currentDstPort.Store(uint32(initPort))
 	c.hsState = hs
 	c.srvCryptoChunks = make(map[uint64][]byte, 4)
 
@@ -178,7 +266,9 @@ func (c *Client) ensureSession() (*transport.Session, error) {
 		FECK:         c.cfg.FECK,
 		C2S0RTT:      hs.ZeroRTTC2S,
 		SendUDP: func(pkt []byte) {
-			_, _ = uConn.Write(pkt)
+			if active := c.activeUDP.Load(); active != nil {
+				_, _ = active.Write(pkt)
+			}
 		},
 		OnUDPDatagram: func(flowID uint64, srcHost string, srcPort uint16, payload []byte) {
 			c.deliverUDPFromTunnel(flowID, srcHost, srcPort, payload)
@@ -195,11 +285,76 @@ func (c *Client) ensureSession() (*transport.Session, error) {
 	}()
 
 	go c.initialRetransmitGuard(sess)
+
+	if c.hopPool != nil {
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			c.portHopLoop(sess)
+		}()
+	}
 	return sess, nil
 }
 
+// portHopLoop periodically mutates BOTH client local ephemeral UDP port and server destination UDP port
+// using QUIC Connection ID migration while draining the old socket for 3s to prevent packet drops.
+func (c *Client) portHopLoop(sess *transport.Session) {
+	select {
+	case <-c.stopCh:
+		return
+	case <-sess.HandshakeReady():
+	}
+
+	for {
+		waitMs := c.hopMinMs
+		if c.hopMaxMs > c.hopMinMs {
+			waitMs += mathrand.IntN(c.hopMaxMs - c.hopMinMs + 1)
+		}
+		timer := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
+		select {
+		case <-c.stopCh:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if sess.Closed() {
+			return
+		}
+
+		curPort := uint16(c.currentDstPort.Load())
+		nextPort := c.hopPool.PickRandom(curPort)
+		newConn, err := c.dialServerPort(nextPort)
+		if err != nil {
+			continue
+		}
+
+		// 1. Start receive loop on new socket BEFORE switching TX pointer
+		c.wg.Add(1)
+		go func(uc *net.UDPConn) {
+			defer c.wg.Done()
+			c.tunnelReadLoop(uc, sess)
+		}(newConn)
+
+		// 2. Atomically switch outbound packets to the new 4-tuple & notify server immediately via PING
+		oldConn := c.activeUDP.Swap(newConn)
+		c.currentDstPort.Store(uint32(nextPort))
+		c.hopCount.Add(1)
+		sess.SendPing()
+
+		c.logger.Debug("performed seamless UDP port hop", "old_dst_port", curPort, "new_dst_port", nextPort)
+
+		// 3. Keep old socket open briefly to drain in-flight return packets without loss
+		if oldConn != nil && oldConn != newConn {
+			time.AfterFunc(hopOldSocketDrainDuration, func() {
+				c.closeTrackedUDP(oldConn)
+			})
+		}
+	}
+}
+
 func (c *Client) emitInitialFlightLocked() {
-	if c.hsState == nil || c.udpConn == nil {
+	uConn := c.activeUDP.Load()
+	if c.hsState == nil || uConn == nil {
 		return
 	}
 	chBytes := wire.BuildTLS13ClientHello(
@@ -213,10 +368,10 @@ func (c *Client) emitInitialFlightLocked() {
 	p0, err0 := wire.PackQUICInitialPacket(c.initialDCID[:], c.clientSCID[:], 0, 0, chBytes[:splitAt], c.initialDCID[:], "client in", 1200)
 	p1, err1 := wire.PackQUICInitialPacket(c.initialDCID[:], c.clientSCID[:], 1, splitAt, chBytes[splitAt:], c.initialDCID[:], "client in", 1200)
 	if err0 == nil {
-		_, _ = c.udpConn.Write(p0)
+		_, _ = uConn.Write(p0)
 	}
 	if err1 == nil {
-		_, _ = c.udpConn.Write(p1)
+		_, _ = uConn.Write(p1)
 	}
 }
 
@@ -404,7 +559,6 @@ func (c *Client) handleSocksConnect(conn *net.TCPConn, dstHost string, dstPort u
 		return
 	}
 
-	// Opportunistic 4ms peek to coalesce first TLS ClientHello / HTTP request into CONNECT_TCP!
 	var peekBuf [900]byte
 	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Millisecond))
 	nPeek, peekErr := conn.Read(peekBuf[:])
@@ -481,7 +635,6 @@ func (c *Client) handleSocksUDPAssociate(ctrlConn *net.TCPConn) {
 
 	go c.pumpSocksUDPToTunnel(relay)
 
-	// RFC 1928 Section 7: Keep UDP relay alive until TCP control socket closes.
 	var sink [128]byte
 	for {
 		if _, err := ctrlConn.Read(sink[:]); err != nil {
@@ -536,7 +689,7 @@ func (c *Client) deliverUDPFromTunnel(flowID uint64, srcHost string, srcPort uin
 	_, _ = relay.conn.WriteToUDP(pkt, appAddr)
 }
 
-// Close stops the SOCKS5 listener, active UDP relays, and tunnel session.
+// Close stops the SOCKS5 listener, active UDP relays, port-hopping sockets, and tunnel session.
 func (c *Client) Close() error {
 	c.stopOnce.Do(func() {
 		close(c.stopCh)
@@ -555,10 +708,14 @@ func (c *Client) Close() error {
 		if c.sess != nil {
 			c.sess.Close(true)
 		}
-		if c.udpConn != nil {
-			_ = c.udpConn.Close()
-		}
 		c.sessMu.Unlock()
+
+		c.allConnsMu.Lock()
+		for uc := range c.openUDPConns {
+			_ = uc.Close()
+		}
+		clear(c.openUDPConns)
+		c.allConnsMu.Unlock()
 
 		c.wg.Wait()
 	})

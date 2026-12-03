@@ -512,6 +512,22 @@ func (s *Session) ActiveStreamCount() int {
 	return len(s.streams)
 }
 
+// SendPing emits an immediate 1-RTT PING frame (used during QUIC port hopping to update server return path).
+func (s *Session) SendPing() {
+	if s.closed.Load() {
+		return
+	}
+	s.suiteMu.RLock()
+	ready := s.tx1RTT != nil
+	s.suiteMu.RUnlock()
+	if !ready {
+		return
+	}
+	var ping [9]byte
+	p := wire.AppendPing(ping[:0], uint64(time.Now().UnixMicro()), false)
+	s.transmitInnerBlock(p, false, false)
+}
+
 // PromoteTo1RTT installs forward-secret `X25519MLKEM768` 1-RTT keys and emits HTTP/3 mimic frames.
 func (s *Session) PromoteTo1RTT(tx, rx *qcrypto.TrafficCipherSuite, sendH3Mimic bool) {
 	s.suiteMu.Lock()

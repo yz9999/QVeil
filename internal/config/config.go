@@ -1,4 +1,4 @@
-// Package config handles JSON/JSONC server & client configuration and `qveil://` shareable URIs.
+// Package config handles JSON/JSONC server & client configuration, port-hopping specs, and `qveil://` URIs.
 package config
 
 import (
@@ -25,6 +25,7 @@ type UserEntry struct {
 // ServerConfig defines all production parameters for the QVeil UDP server.
 type ServerConfig struct {
 	Listen             string      `json:"listen"`
+	HopPorts           string      `json:"hop_ports,omitempty"`
 	Workers            int         `json:"workers"`
 	PrivateKey         string      `json:"private_key"`
 	Users              []UserEntry `json:"users"`
@@ -42,10 +43,13 @@ type ServerConfig struct {
 	AdminListen        string      `json:"admin_listen"`
 }
 
-// ClientConfig defines parameters for the companion Go SOCKS5 client.
+// ClientConfig defines parameters for the companion Go SOCKS5 client (including dynamic Port Hopping).
 type ClientConfig struct {
 	URI           string  `json:"uri,omitempty"`
 	Server        string  `json:"server"`
+	HopPorts      string  `json:"hop_ports,omitempty"`
+	HopMinMs      int     `json:"hop_min_ms,omitempty"`
+	HopMaxMs      int     `json:"hop_max_ms,omitempty"`
 	PublicKey     string  `json:"public_key"`
 	ShortID       string  `json:"short_id"`
 	SNI           string  `json:"sni"`
@@ -109,7 +113,7 @@ func LoadServerConfig(path string) (*ServerConfig, error) {
 		return nil, err
 	}
 	cfg := &ServerConfig{
-		Listen:             "0.0.0.0:443",
+		Listen:             "0.0.0.0:38492",
 		MasqueradeUpstream: "www.cloudflare.com:443",
 		ShapingScheme:      DefaultShapingScheme,
 		FECMode:            "auto",
@@ -128,10 +132,15 @@ func LoadServerConfig(path string) (*ServerConfig, error) {
 	return cfg, nil
 }
 
-// NormalizeAndValidate fills defaults and validates cryptographic keys and short IDs.
+// NormalizeAndValidate fills defaults and validates cryptographic keys, short IDs, and optional hop_ports.
 func (c *ServerConfig) NormalizeAndValidate() error {
 	if c.Listen == "" {
-		c.Listen = "0.0.0.0:443"
+		c.Listen = "0.0.0.0:38492"
+	}
+	if c.HopPorts != "" {
+		if _, err := ParsePortHopSpec(c.HopPorts); err != nil {
+			return err
+		}
 	}
 	if c.MasqueradeUpstream == "" {
 		c.MasqueradeUpstream = "www.cloudflare.com:443"
@@ -207,12 +216,21 @@ func LoadClientConfig(path string) (*ClientConfig, error) {
 		if cfg.SocksListen != "" {
 			fromURI.SocksListen = cfg.SocksListen
 		}
+		if cfg.HopPorts != "" {
+			fromURI.HopPorts = cfg.HopPorts
+		}
+		if cfg.HopMinMs > 0 {
+			fromURI.HopMinMs = cfg.HopMinMs
+		}
+		if cfg.HopMaxMs > 0 {
+			fromURI.HopMaxMs = cfg.HopMaxMs
+		}
 		return fromURI, nil
 	}
 	return cfg, nil
 }
 
-// ParseClientURI parses `qveil://<pubKeyB64>@<host>:<port>?sni=...&sid=...&fec=auto&tx_mbps=...#Tag`.
+// ParseClientURI parses `qveil://<pubKeyB64>@<host>:<port>?sni=...&sid=...&hop=25000-45000&hop_int=15-40#Tag`.
 func ParseClientURI(rawURI string) (*ClientConfig, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURI))
 	if err != nil {
@@ -228,7 +246,7 @@ func ParseClientURI(rawURI string) (*ClientConfig, error) {
 	host := u.Hostname()
 	port := u.Port()
 	if port == "" {
-		port = "443"
+		port = "38492"
 	}
 	q := u.Query()
 	sni := q.Get("sni")
@@ -255,12 +273,26 @@ func ParseClientURI(rawURI string) (*ClientConfig, error) {
 			txMbps = parsed
 		}
 	}
+	hopSpec := q.Get("hop")
+	if hopSpec != "" {
+		if _, err := ParsePortHopSpec(hopSpec); err != nil {
+			return nil, err
+		}
+	}
+	hopMinMs, hopMaxMs, err := ParseHopIntervalSpec(q.Get("hop_int"))
+	if err != nil {
+		return nil, err
+	}
+
 	tag := u.Fragment
 	if tag == "" {
 		tag = "QVeil-PQ-H3"
 	}
 	return &ClientConfig{
 		Server:        net.JoinHostPort(host, port),
+		HopPorts:      hopSpec,
+		HopMinMs:      hopMinMs,
+		HopMaxMs:      hopMaxMs,
 		PublicKey:     pk,
 		ShortID:       sid,
 		SNI:           sni,
@@ -275,10 +307,22 @@ func ParseClientURI(rawURI string) (*ClientConfig, error) {
 
 // BuildShareURI formats a compact single-line `qveil://` shareable credential link.
 func BuildShareURI(pubKey [32]byte, shortID [8]byte, host string, port int, sni, tag string) string {
+	return BuildShareURIWithHop(pubKey, shortID, host, port, sni, "", "", tag)
+}
+
+// BuildShareURIWithHop formats a `qveil://` shareable link including optional port-hopping parameters.
+func BuildShareURIWithHop(pubKey [32]byte, shortID [8]byte, host string, port int, sni, hopSpec, hopInt, tag string) string {
 	q := url.Values{}
 	q.Set("sni", sni)
 	q.Set("sid", hex.EncodeToString(shortID[:]))
 	q.Set("fec", "auto")
+	if hopSpec != "" {
+		q.Set("hop", hopSpec)
+		if hopInt == "" {
+			hopInt = "15-40"
+		}
+		q.Set("hop_int", hopInt)
+	}
 	u := &url.URL{
 		Scheme:   "qveil",
 		User:     url.User(EncodeKey32(pubKey[:])),
