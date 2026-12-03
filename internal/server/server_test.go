@@ -416,8 +416,8 @@ func TestPortHoppingAndUnlinkableDCIDRotationUnderLoad(t *testing.T) {
 		Server:        srv.BoundUDPAddr().String(),
 		TransportMode: "udp",
 		HopPorts:      hopSpec,
-		HopMinMs:      35,
-		HopMaxMs:      55,
+		HopMinMs:      22,
+		HopMaxMs:      38,
 		PublicKey:     config.EncodeKey32(pk[:]),
 		ShortID:       hex.EncodeToString(sid[:]),
 		SNI:           "www.cloudflare.com",
@@ -504,7 +504,7 @@ func TestSamePortTCPOriginSpliceAndAutoFallbackWhenUDPBlocked(t *testing.T) {
 			go func(conn net.Conn) {
 				defer conn.Close()
 				buf := make([]byte, 4096)
-				n, _ := conn.Read(buf)
+				buf, _ = io.ReadAll(conn); n := len(buf)
 				_, _ = conn.Write(append([]byte("UPSTREAM-TCP-ORIGIN:"), buf[:min(n, 32)]...))
 			}(c)
 		}
